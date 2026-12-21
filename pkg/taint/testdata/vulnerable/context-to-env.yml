@@ -1,0 +1,10 @@
+name: context to env
+on: pull_request
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: export title
+        env:
+          TITLE: ${{ github.event.issue.title }}
+        run: echo "done"

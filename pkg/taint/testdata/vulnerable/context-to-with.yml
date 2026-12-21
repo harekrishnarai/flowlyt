@@ -1,0 +1,10 @@
+name: context to with
+on: pull_request
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: action
+        uses: some/action@v1
+        with:
+          title: ${{ github.event.issue.title }}

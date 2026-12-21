@@ -1,0 +1,11 @@
+name: block run
+on: pull_request
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: multi
+        run: |
+          echo start
+          echo "${{ github.event.pull_request.title }}"
+          echo end

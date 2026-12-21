@@ -1,0 +1,12 @@
+name: matrix
+on: pull_request
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        title:
+          - ${{ github.event.pull_request.title }}
+    steps:
+      - name: use
+        run: echo "${{ matrix.title }}"

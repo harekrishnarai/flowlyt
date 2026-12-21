@@ -1,0 +1,14 @@
+name: clean
+on: push
+env:
+  STATIC: hello
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: safe contexts
+        run: echo "${{ github.sha }} ${{ secrets.TOKEN }} ${{ env.STATIC }}"
+      - name: sanitized
+        env:
+          PAYLOAD: ${{ toJSON(github.event.commits) }}
+        run: echo "$PAYLOAD"

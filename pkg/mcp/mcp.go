@@ -36,6 +36,7 @@ import (
 	"github.com/harekrishnarai/flowlyt/v2/pkg/report"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/rules"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/suppress"
+	"github.com/harekrishnarai/flowlyt/v2/pkg/taint"
 )
 
 // protocol versions this server understands.
@@ -602,6 +603,13 @@ func executeRules(workflows []parser.WorkflowFile, platform string) ([]rules.Fin
 			return nil, fmt.Errorf("failed to scan %s: %w", workflow.Path, err)
 		}
 		findings = append(findings, ruleFindings...)
+	}
+
+	// Taint analysis is GitHub Actions specific (GitLab pipelines have no
+	// steps[].run), and its findings are deduplicated against the
+	// pattern-based injection rule before merging.
+	if platform != constants.PlatformGitLab {
+		findings = append(findings, taint.Dedupe(taint.AnalyzeAll(workflows), findings)...)
 	}
 
 	findings = report.DeduplicateFindings(findings)
