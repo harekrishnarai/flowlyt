@@ -1,8 +1,10 @@
 <h1>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.png">
-    <img src="docs/assets/logo-light.png" alt="Flowlyt" width="244">
-  </picture>
+  <a href="https://docs.flowlyt.dev">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.png">
+      <img src="docs/assets/logo-light.png" alt="Flowlyt" width="244">
+    </picture>
+  </a>
 </h1>
 
 [![Release](https://img.shields.io/github/v/release/harekrishnarai/flowlyt?sort=semver&display_name=release)](https://github.com/harekrishnarai/flowlyt/releases/latest)
@@ -12,11 +14,17 @@
 [![Go Version](https://img.shields.io/github/go-mod/go-version/harekrishnarai/flowlyt)](go.mod)
 [![License](https://img.shields.io/github/license/harekrishnarai/flowlyt)](LICENSE)
 
-A static security analyzer for GitHub Actions and GitLab CI/CD workflows.
+Flowlyt scans GitHub Actions, GitLab CI, MCP manifests and agent instructions for security risks without running your pipelines.
+
+[Install](https://docs.flowlyt.dev/getting-started/installation) · [Quickstart](https://docs.flowlyt.dev/getting-started/quickstart) · [Rules](https://docs.flowlyt.dev/rules/security-rules) · [Agent skill](https://docs.flowlyt.dev/agents/skill) · [CLI reference](https://docs.flowlyt.dev/reference/commands)
 
 Presented at AppSec Village DEF CON 33 and Black Hat Europe 2025.
 
 ## Installation
+
+See the [installation guide](https://docs.flowlyt.dev/getting-started/installation) for release binaries, checksum verification, containers and platform requirements. The [quickstart](https://docs.flowlyt.dev/getting-started/quickstart) walks through your first scan and how to verify a fix.
+
+> **Release compatibility:** v2.2.0 supports workflow scans and JSON reports. [Build from source](https://docs.flowlyt.dev/getting-started/installation#build-from-source) for agent configuration scanning, MCP, stdin, JSONL, baselines and `--fail-on`. Check `flowlyt scan --help` for available options.
 
 ### Homebrew (macOS / Linux)
 
@@ -36,7 +44,9 @@ Or build from source:
 ```bash
 git clone https://github.com/harekrishnarai/flowlyt.git
 cd flowlyt
-go build -o flowlyt ./cmd/flowlyt
+go build -trimpath -o ./bin/flowlyt ./cmd/flowlyt
+export PATH="$PWD/bin:$PATH"
+flowlyt --help
 ```
 
 ## Agent skill
@@ -52,8 +62,6 @@ Choose Codex, OpenCode or Claude Code in the installer. The skill teaches the ag
 Try: “Use Flowlyt to review this checkout. Show the affected files and lines, explain the trust boundary, and ask before editing.”
 
 [Agent setup](https://docs.flowlyt.dev/agents/skill) · [MCP tools](https://docs.flowlyt.dev/agents/mcp) · [Automation](https://docs.flowlyt.dev/agents/automation)
-
-> **Release compatibility:** v2.2.0 supports local workflow scans and JSON reports. Build from `main` for the agent configuration scanner, MCP, stdin, JSONL, baselines and `--fail-on`. Check `flowlyt scan --help` for the capabilities of your installed binary.
 
 ## Usage
 <img width="2081" height="1210" alt="flowlyt-demo" src="https://github.com/user-attachments/assets/0c1469db-67b0-425c-a142-c7a05f9715f2" />
@@ -79,14 +87,9 @@ cat .github/workflows/ci.yml | flowlyt scan --workflow -
 ### Scan a remote repository
 
 ```bash
-# GitHub — via environment variable, gh CLI, or flag
-export GITHUB_TOKEN=ghp_your_token
-export GITHUB_TOKEN=$(gh auth token)
-flowlyt scan --url https://github.com/owner/repo --github-token <your-github-token>
-
-# GitLab
-export GITLAB_TOKEN=glpat_your_token
-flowlyt scan --platform gitlab --url https://gitlab.com/owner/repo --gitlab-token glpat_your_token
+# For private repositories, supply credentials through your secret manager.
+flowlyt scan --url https://github.com/owner/repo
+flowlyt scan --platform gitlab --url https://gitlab.com/owner/repo
 ```
 
 ### Scan a specific ref (branch, tag, or commit SHA)
@@ -134,96 +137,25 @@ flowlyt mcp
 `scan_repo`, and `list_rules`. Logs go to stderr, so stdout stays a clean
 protocol stream.
 
-## How It Works
+## CI and automation
 
-Flowlyt parses workflow files into an AST, runs a rule engine across the tree
-(injection, secrets, supply chain, misconfigurations), then optionally passes
-findings through an AI layer for false positive verification. Results are
-emitted as text, JSON, or SARIF.
-
-## Features
-
-- 110+ security rules covering injection, secrets, supply chain, and misconfigurations
-- AST-based analysis with call graph, reachability, and data flow
-- AI-assisted false positive reduction (OpenAI, Gemini, Claude, Grok, Perplexity)
-- Context-aware severity adjustment based on workflow type and triggers
-- Dependabot configuration auditing (`.github/dependabot.yml`)
-- SARIF output for GitHub Security tab integration
-- OSV.dev vulnerability intelligence
-- Custom rules and policy enforcement
-- GitHub Actions and GitLab CI/CD support
-
-## GitHub Actions Integration
-
-```yaml
-name: Security Scan
-on: [push, pull_request]
-
-jobs:
-  security:
-    runs-on: ubuntu-latest
-    permissions:
-      security-events: write
-      contents: read
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Run Flowlyt
-        uses: harekrishnarai/flowlyt@v2.2.0
-        with:
-          output-format: 'sarif'
-          output-file: 'flowlyt-results.sarif'
-          min-severity: 'MEDIUM'
-          fail-on-severity: 'HIGH'
-
-      - name: Upload to GitHub Security
-        if: always()
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: flowlyt-results.sarif
-          category: flowlyt
-```
-
-> AI analysis is available via CLI only. Use `--ai` flag for AI-enhanced local scans.
-
-## AI Analysis
-
-Flowlyt supports AI-assisted verification using your own API key (BYOK).
-
-```bash
-export AI_API_KEY=your-api-key
-flowlyt scan --repo ./my-repo --ai openai
-flowlyt scan --repo ./my-repo --ai gemini
-flowlyt scan --repo ./my-repo --ai claude
-flowlyt scan --repo ./my-repo --ai grok
-flowlyt scan --repo ./my-repo --ai perplexity
-```
-
-| Provider | Environment Variable | Get Key |
-|----------|---------------------|---------|
-| OpenAI | `AI_API_KEY` | platform.openai.com/api-keys |
-| Gemini | `AI_API_KEY` | aistudio.google.com/app/apikey |
-| Claude | `AI_API_KEY` | console.anthropic.com |
-| Grok | `AI_API_KEY` | console.x.ai |
-| Perplexity | `AI_API_KEY` | perplexity.ai/settings/api |
+- [GitHub Actions](https://docs.flowlyt.dev/integrations/github-actions) — pin the scanner, gate pull requests and upload SARIF.
+- [GitLab CI](https://docs.flowlyt.dev/integrations/gitlab-ci) — scan pipelines and retain reports.
+- [Automation](https://docs.flowlyt.dev/agents/automation) — distinguish findings from tool failures and validate JSONL.
+- [Optional AI verification](https://docs.flowlyt.dev/integrations/ai-integration) — review data disclosure and provider settings before enabling.
 
 ## Documentation
 
-[Browse the documentation](https://docs.flowlyt.dev) · [Documentation index for agents](https://docs.flowlyt.dev/llms.txt)
+[docs.flowlyt.dev](https://docs.flowlyt.dev) is the guide and reference site. Agents can start with [llms.txt](https://docs.flowlyt.dev/llms.txt) and fetch individual pages as Markdown.
 
-| Topic | Path |
-|-------|------|
-| Quick Start | [docs/guides/quick-start.md](docs/guides/quick-start.md) |
-| Installation | [docs/guides/installation.md](docs/guides/installation.md) |
-| CLI Reference | [docs/reference/cli-reference.md](docs/reference/cli-reference.md) |
-| Configuration | [docs/reference/configuration.md](docs/reference/configuration.md) |
-| Security Rules | [docs/reference/security-rules.md](docs/reference/security-rules.md) |
-| Custom Rules | [docs/reference/custom-rules.md](docs/reference/custom-rules.md) |
-| AI Integration | [docs/features/ai-integration.md](docs/features/ai-integration.md) |
-| AST Analysis | [docs/features/ast-analysis.md](docs/features/ast-analysis.md) |
-| CI/CD Integration | [docs/integrations/cicd-integration.md](docs/integrations/cicd-integration.md) |
-| Architecture | [docs/advanced/architecture.md](docs/advanced/architecture.md) |
+| Task | Guide |
+| --- | --- |
+| Choose a scan target | [Coverage](https://docs.flowlyt.dev/getting-started/overview) · [Examples](https://docs.flowlyt.dev/reference/scanning-examples) |
+| Trace untrusted inputs | [Taint analysis](https://docs.flowlyt.dev/concepts/taint-analysis) · [Security rules](https://docs.flowlyt.dev/rules/security-rules) |
+| Configure a project | [Configuration](https://docs.flowlyt.dev/reference/configuration) · [Custom rules](https://docs.flowlyt.dev/rules/custom-rules) |
+| Review reports | [Output formats](https://docs.flowlyt.dev/reference/output-formats) · [False positives and baselines](https://docs.flowlyt.dev/reference/false-positives) |
+| Scan an organization | [Organization scans](https://docs.flowlyt.dev/governance/organization-scans) · [Policy enforcement](https://docs.flowlyt.dev/governance/policy-enforcement) |
+| Diagnose a failed scan | [Troubleshooting](https://docs.flowlyt.dev/reference/troubleshooting) |
 
 ## Contributing
 
