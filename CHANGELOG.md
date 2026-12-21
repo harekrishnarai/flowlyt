@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [2.3.0] - 2026-12-22
 
-Planned for **v2.3.0**. Use a source build until the release is published.
+[Installation](https://docs.flowlyt.dev/getting-started/installation) · [Agent setup](https://docs.flowlyt.dev/agents/skill) · [Automation](https://docs.flowlyt.dev/agents/automation)
 
 ### Added
 

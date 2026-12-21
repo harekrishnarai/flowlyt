@@ -2,7 +2,7 @@
 name: flowlyt
 description: Review a project's GitHub Actions or GitLab CI pipelines, MCP manifests, and agent instructions with Flowlyt. Use for Flowlyt scans, triaging CI security findings, verifying workflow fixes, or adding a severity gate. Prefer local static analysis; no AI provider or MCP server is required.
 license: Apache-2.0
-compatibility: Requires the Flowlyt CLI on PATH or an already configured Flowlyt MCP server. Agent configuration scans and MCP require a build with those features.
+compatibility: Requires the Flowlyt CLI on PATH or a configured Flowlyt MCP server. Agent configuration scans and MCP require Flowlyt v2.3.0 or newer.
 ---
 
 # Flowlyt review
@@ -31,7 +31,7 @@ For tools that capture stdout in the conversation, direct `--output-file` to a n
 jq '{workflowsCount,summary,findings:[.findings[]? | {RuleID,Severity,FilePath,LineNumber,JobName,StepName}]}' "$report"
 ```
 
-- **Released v2.2.0:** use file or repository scans with JSON. Do not assume support for stdin, JSONL, `--fail-on`, MCP or agent files. When those are required, check for a current source build and report the gap if unavailable.
+- **Upgrading from v2.2.0:** file and repository scans with JSON work on the older release. For stdin, JSONL, `--fail-on`, baselines, MCP or agent files, use v2.3.0 or newer. Report unavailable capabilities rather than silently skipping them.
 - **Current builds:** `--workflow -` reads complete YAML from stdin. `--min-severity INFO` includes hardening notes. `--fail-on HIGH` requests exit 2 on a reported HIGH or CRITICAL; exit 0 alone never means no findings. Other nonzero exits are errors, not successful scans. Preserve the exit status before parsing the report.
 - **MCP alternative:** use `scan_repo` with `path` pointing to the local checkout on the server, or `scan_workflow` with `workflow` containing the entire YAML string and optional `filename`. Set `platform` to `github` or `gitlab` and `min_severity` explicitly, e.g. `LOW`. `list_rules` takes `{}`. Check for protocol errors and `isError` before parsing the JSON in `content[0].text`. Do not assume CLI policy or baseline settings apply to MCP.
 
