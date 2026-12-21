@@ -32,6 +32,7 @@ import (
 	"github.com/harekrishnarai/flowlyt/v2/pkg/agentconfig"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/ai"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/analysis/astutil"
+	"github.com/harekrishnarai/flowlyt/v2/pkg/baseline"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/concurrent"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/config"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/constants"
@@ -46,6 +47,7 @@ import (
 	"github.com/harekrishnarai/flowlyt/v2/pkg/policies"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/report"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/rules"
+	"github.com/harekrishnarai/flowlyt/v2/pkg/suppress"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/terminal"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/validation"
 )
@@ -203,6 +205,18 @@ func main() {
 					&cli.BoolFlag{
 						Name:  "no-progress",
 						Usage: "Disable progress reporting",
+					},
+					&cli.BoolFlag{
+						Name:  "no-ignores",
+						Usage: "Disable inline ignore comments (flowlyt: ignore[...])",
+					},
+					&cli.StringFlag{
+						Name:  "baseline",
+						Usage: "Baseline file of accepted finding fingerprints to suppress",
+					},
+					&cli.StringFlag{
+						Name:  "save-baseline",
+						Usage: "Write the fingerprints of current findings to this file and exit successfully",
 					},
 					&cli.BoolFlag{
 						Name:  "no-default-rules",
@@ -1037,8 +1051,20 @@ func enhanceFindingsWithAI(c *cli.Context, findings []rules.Finding, workflowFil
 	return resultFindings, nil
 }
 
+// scanFilters carries the finding-level filters applied before reporting.
+type scanFilters struct {
+	NoIgnores        bool
+	BaselinePath     string
+	SaveBaselinePath string
+	Sources          suppress.Sources
+}
+
 // processAndGenerateReport filters findings, generates reports, and prints summary
-func processAndGenerateReport(allFindings []rules.Finding, cfg *config.Config, outputFormat, outputFile string, startTime time.Time, workflowsCount, rulesCount int, repoLocalPath string, repoURL string, enableVulnIntel bool, verbose bool, astStats *astutil.Stats, failOn string) error {
+func processAndGenerateReport(allFindings []rules.Finding, cfg *config.Config, outputFormat, outputFile string, startTime time.Time, workflowsCount, rulesCount int, repoLocalPath string, repoURL string, enableVulnIntel bool, verbose bool, astStats *astutil.Stats, failOn string, filters scanFilters) error {
+	// Inline ignore comments are honored before any other filter so the
+	// suppressed count reflects what was actually removed from the scan.
+	allFindings, inlineSuppressed := applyInlineIgnores(allFindings, filters)
+
 	// Filter findings based on configuration
 	filteredFindings := []rules.Finding{}
 	for _, finding := range allFindings {
@@ -1064,8 +1090,29 @@ func processAndGenerateReport(allFindings []rules.Finding, cfg *config.Config, o
 	// number of findings actually reported).
 	sortedFindings = report.DeduplicateFindings(sortedFindings)
 
+	// Saving a baseline writes the current fingerprints and exits successfully
+	// without applying a baseline or failing on findings.
+	if filters.SaveBaselinePath != "" {
+		if err := baseline.SaveFindings(filters.SaveBaselinePath, sortedFindings); err != nil {
+			return err
+		}
+		statusf("Baseline written to %s (%d finding(s))\n", filters.SaveBaselinePath, len(sortedFindings))
+		return nil
+	}
+
+	baselined := 0
+	if filters.BaselinePath != "" {
+		b, err := baseline.Load(filters.BaselinePath)
+		if err != nil {
+			return err
+		}
+		sortedFindings, baselined = b.Filter(sortedFindings)
+	}
+
 	// Calculate summary
 	summary := report.CalculateSummary(sortedFindings)
+	summary.Suppressed = inlineSuppressed
+	summary.Baselined = baselined
 
 	// Create scan result
 	suppressedCount := 0
@@ -1149,6 +1196,15 @@ func processAndGenerateReport(allFindings []rules.Finding, cfg *config.Config, o
 	}
 
 	return nil
+}
+
+// applyInlineIgnores applies flowlyt ignore comments unless --no-ignores was
+// given, returning the remaining findings and the number suppressed.
+func applyInlineIgnores(findings []rules.Finding, filters scanFilters) ([]rules.Finding, int) {
+	if filters.NoIgnores {
+		return findings, 0
+	}
+	return suppress.Apply(findings, filters.Sources, suppress.Options{})
 }
 
 // validateInputs validates all user inputs before processing
@@ -1379,7 +1435,29 @@ func scan(c *cli.Context, outputFormat, outputFile string) error {
 	}
 
 	// Process results and generate report
-	return processAndGenerateReport(allFindings, cfg, outputFormat, outputFile, startTime, len(workflowFiles), len(standardRules), repoLocalPath, repoURL, c.Bool("enable-vuln-intel"), c.Bool("verbose"), astStats, c.String("fail-on"))
+	return processAndGenerateReport(allFindings, cfg, outputFormat, outputFile, startTime, len(workflowFiles), len(standardRules), repoLocalPath, repoURL, c.Bool("enable-vuln-intel"), c.Bool("verbose"), astStats, c.String("fail-on"), scanFilters{
+		NoIgnores:        c.Bool("no-ignores"),
+		BaselinePath:     c.String("baseline"),
+		SaveBaselinePath: c.String("save-baseline"),
+		Sources:          scanSources(workflowFiles, agentFiles),
+	})
+}
+
+// scanSources exposes already-loaded file content to inline suppression so it
+// does not have to re-read files from disk (or fail for stdin workflows).
+func scanSources(workflows []parser.WorkflowFile, agentFiles []agentconfig.File) suppress.Sources {
+	sources := make(suppress.Sources, len(workflows)+len(agentFiles))
+	for _, workflow := range workflows {
+		if workflow.Path != "" {
+			sources[workflow.Path] = workflow.Content
+		}
+	}
+	for _, file := range agentFiles {
+		if file.Path != "" {
+			sources[file.Path] = file.Content
+		}
+	}
+	return sources
 }
 
 // shouldIncludeSeverity checks if a finding should be included based on minimum severity

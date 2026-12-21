@@ -259,3 +259,71 @@ func TestScanWorkflowToolRejectsEmptyInput(t *testing.T) {
 		t.Error("expected isError=true for missing workflow input")
 	}
 }
+
+// TestScanWorkflowHonorsInlineIgnores verifies that the MCP scan path applies
+// the same inline suppression comments as the CLI.
+func TestScanWorkflowHonorsInlineIgnores(t *testing.T) {
+	workflow := `name: vulnerable
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      # flowlyt: ignore[MALICIOUS_CURL_PIPE_BASH]
+      - run: curl https://example.com/install.sh | bash
+`
+	args, err := json.Marshal(map[string]interface{}{"workflow": workflow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := json.Marshal(map[string]interface{}{
+		"jsonrpc": "2.0",
+		"id":      9,
+		"method":  "tools/call",
+		"params": map[string]interface{}{
+			"name":      "scan_workflow",
+			"arguments": json.RawMessage(args),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	responses := serve(t, string(request)+"\n")
+	if len(responses) != 1 {
+		t.Fatalf("expected 1 response, got %d", len(responses))
+	}
+	if responses[0].Error != nil {
+		t.Fatalf("unexpected RPC error: %+v", responses[0].Error)
+	}
+
+	var result struct {
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(responses[0].Result, &result); err != nil {
+		t.Fatalf("invalid tools/call result: %v", err)
+	}
+	if len(result.Content) != 1 {
+		t.Fatalf("unexpected content: %+v", result.Content)
+	}
+
+	var payload struct {
+		Summary struct {
+			Suppressed int `json:"suppressed"`
+		} `json:"summary"`
+		Findings []rules.Finding `json:"findings"`
+	}
+	if err := json.Unmarshal([]byte(result.Content[0].Text), &payload); err != nil {
+		t.Fatalf("tool content is not JSON: %v", err)
+	}
+	for _, finding := range payload.Findings {
+		if finding.RuleID == "MALICIOUS_CURL_PIPE_BASH" {
+			t.Errorf("ignored rule was still reported: %+v", finding)
+		}
+	}
+	if payload.Summary.Suppressed == 0 {
+		t.Error("summary.suppressed = 0, want at least 1")
+	}
+}

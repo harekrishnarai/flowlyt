@@ -151,20 +151,39 @@ func (g *Generator) addSARIFResult(run *sarif.Run, finding rules.Finding) {
 		WithArtifactLocation(sarif.NewSimpleArtifactLocation(normalizedPath))
 
 	if finding.LineNumber > 0 {
-		codeContext := buildCodeContext(finding.FilePath, finding.LineNumber)
-		if codeContext != nil {
-			region := sarif.NewRegion().
-				WithStartLine(codeContext.StartLine).
-				WithEndLine(codeContext.EndLine).
-				WithSnippet(sarif.NewArtifactContent().WithText(formatSnippetRaw(codeContext.Lines)))
-			location.WithRegion(region)
-		} else {
-			region := sarif.NewSimpleRegion(finding.LineNumber, finding.LineNumber)
-			location.WithRegion(region)
+		endLine := finding.LineNumber
+		if finding.EndLine > endLine {
+			endLine = finding.EndLine
 		}
+		region := sarif.NewRegion().
+			WithStartLine(finding.LineNumber).
+			WithEndLine(endLine)
+		if finding.Column > 0 {
+			region.WithStartColumn(finding.Column)
+		}
+		if finding.EndColumn > 0 {
+			region.WithEndColumn(finding.EndColumn)
+		}
+		if codeContext := buildCodeContext(finding.FilePath, finding.LineNumber); codeContext != nil {
+			region.WithSnippet(sarif.NewArtifactContent().WithText(formatSnippetRaw(codeContext.Lines)))
+		}
+		location.WithRegion(region)
 	}
 
 	result.AddLocation(sarif.NewLocation().WithPhysicalLocation(location))
+
+	for _, related := range finding.RelatedLocations {
+		relatedLocation := sarif.NewLocation().
+			WithPhysicalLocation(sarif.NewPhysicalLocation().
+				WithArtifactLocation(sarif.NewSimpleArtifactLocation(g.normalizeFilePath(related.FilePath))))
+		if related.LineNumber > 0 {
+			relatedLocation.PhysicalLocation.WithRegion(sarif.NewSimpleRegion(related.LineNumber, related.LineNumber))
+		}
+		if related.Message != "" {
+			relatedLocation.WithMessage(sarif.NewTextMessage(related.Message))
+		}
+		result.AddRelatedLocation(relatedLocation)
+	}
 
 	// Add logical locations for workflow context
 	if finding.JobName != "" {
@@ -214,6 +233,9 @@ func (g *Generator) addSARIFResult(run *sarif.Run, finding rules.Finding) {
 	}
 	if finding.FileContext != "" {
 		result.Properties["fileContext"] = finding.FileContext
+	}
+	if finding.YAMLPath != "" {
+		result.Properties["yamlPath"] = finding.YAMLPath
 	}
 	if finding.AIVerified {
 		result.Properties["ai.verified"] = true
