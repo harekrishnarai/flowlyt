@@ -435,7 +435,7 @@ ignore:
 
 # Use inline suppressions
 # In workflow files:
-# flowlyt:ignore HARDCODED_SECRET - This is test data
+# flowlyt: ignore[HARDCODED_SECRET] - This is test data
 test_api_key: "sk-test_1234567890"
 ```
 

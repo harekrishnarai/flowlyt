@@ -475,6 +475,13 @@ func (ef *EnhancedFormatter) FormatBoxedFinding(finding rules.Finding, number in
 	return output.String()
 }
 
+// CleanFilePath returns the repository-relative form of a finding's file path.
+// It is the normalization shared by every report writer and by baseline
+// fingerprints, so the same finding compares equal across outputs.
+func CleanFilePath(filePath string) string {
+	return cleanFilePath(filePath)
+}
+
 // cleanFilePath removes temporary directory paths and returns a clean repository-relative path
 func cleanFilePath(filePath string) string {
 	// Normalize path separators

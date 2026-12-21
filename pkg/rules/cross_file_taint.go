@@ -95,6 +95,11 @@ func checkCrossFileTaint(workflow parser.WorkflowFile) []Finding {
 				def.RelPath, taintedInput,
 			),
 			LineNumber: lineNumber,
+			RelatedLocations: []RelatedLocation{{
+				FilePath:   def.RelPath,
+				LineNumber: use.Line,
+				Message:    fmt.Sprintf("input `%s` is executed here as %s", taintedInput, use.SinkKind),
+			}},
 		})
 	}
 

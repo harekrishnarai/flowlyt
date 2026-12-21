@@ -34,6 +34,7 @@ import (
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/report"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/rules"
+	"github.com/harekrishnarai/flowlyt/v2/pkg/suppress"
 )
 
 // protocol versions this server understands.
@@ -419,15 +420,18 @@ func scanWorkflowTool(args json.RawMessage) toolResult {
 	if err != nil {
 		return errorResult(err.Error())
 	}
+	findings, suppressed := suppress.Apply(findings, suppress.Sources{workflow.Path: workflow.Content}, suppress.Options{})
 	findings, err = filterBySeverity(findings, input.MinSeverity)
 	if err != nil {
 		return errorResult(err.Error())
 	}
 
+	summary := report.CalculateSummary(findings)
+	summary.Suppressed = suppressed
 	return textResult(scanOutput{
 		Platform: platform,
 		File:     filename,
-		Summary:  report.CalculateSummary(findings),
+		Summary:  summary,
 		Findings: findings,
 	})
 }
@@ -479,18 +483,37 @@ func scanRepoTool(args json.RawMessage) toolResult {
 		findings = report.DeduplicateFindings(findings)
 		findings = report.SortFindingsBySeverity(findings)
 	}
+	findings, suppressed := suppress.Apply(findings, repoSources(workflows, agentFiles), suppress.Options{})
 	findings, err = filterBySeverity(findings, input.MinSeverity)
 	if err != nil {
 		return errorResult(err.Error())
 	}
 
+	summary := report.CalculateSummary(findings)
+	summary.Suppressed = suppressed
 	return textResult(scanOutput{
 		Platform: platform,
 		Path:     input.Path,
 		Files:    len(workflows),
-		Summary:  report.CalculateSummary(findings),
+		Summary:  summary,
 		Findings: findings,
 	})
+}
+
+// repoSources exposes loaded file content to inline suppression.
+func repoSources(workflows []parser.WorkflowFile, agentFiles []agentconfig.File) suppress.Sources {
+	sources := make(suppress.Sources, len(workflows)+len(agentFiles))
+	for _, workflow := range workflows {
+		if workflow.Path != "" {
+			sources[workflow.Path] = workflow.Content
+		}
+	}
+	for _, file := range agentFiles {
+		if file.Path != "" {
+			sources[file.Path] = file.Content
+		}
+	}
+	return sources
 }
 
 type ruleInfo struct {

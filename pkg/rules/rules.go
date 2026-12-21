@@ -92,6 +92,7 @@ func (re *RuleEngine) ExecuteRules(workflow parser.WorkflowFile, rules []Rule) [
 	}
 
 	perRule := make([][]Finding, len(active))
+	locations := newLocationIndex(workflow.Content)
 
 	workers := runtime.GOMAXPROCS(0)
 	if workers > len(active) {
@@ -100,7 +101,7 @@ func (re *RuleEngine) ExecuteRules(workflow parser.WorkflowFile, rules []Rule) [
 
 	if workers <= 1 || len(active) < parallelRuleThreshold {
 		for i, rule := range active {
-			perRule[i] = re.runRule(rule, workflow, ctx)
+			perRule[i] = re.runRule(rule, workflow, ctx, locations)
 		}
 	} else {
 		var next atomic.Int64
@@ -114,7 +115,7 @@ func (re *RuleEngine) ExecuteRules(workflow parser.WorkflowFile, rules []Rule) [
 					if i >= len(active) {
 						return
 					}
-					perRule[i] = re.runRule(active[i], workflow, ctx)
+					perRule[i] = re.runRule(active[i], workflow, ctx, locations)
 				}
 			}()
 		}
@@ -135,7 +136,7 @@ func (re *RuleEngine) ExecuteRules(workflow parser.WorkflowFile, rules []Rule) [
 
 // runRule executes one rule and applies configuration filtering and
 // context-aware adjustments to its findings.
-func (re *RuleEngine) runRule(rule Rule, workflow parser.WorkflowFile, ctx *context.WorkflowContext) []Finding {
+func (re *RuleEngine) runRule(rule Rule, workflow parser.WorkflowFile, ctx *context.WorkflowContext, locations *locationIndex) []Finding {
 	findings := rule.Check(workflow)
 	if len(findings) == 0 {
 		return nil
@@ -143,6 +144,8 @@ func (re *RuleEngine) runRule(rule Rule, workflow parser.WorkflowFile, ctx *cont
 
 	filtered := findings[:0]
 	for _, finding := range findings {
+		locations.enrich(&finding)
+
 		// Check if should be ignored by configuration
 		if re.config != nil && re.config.ShouldIgnoreForRule(finding.RuleID, finding.Evidence, workflow.Path) {
 			continue
@@ -249,6 +252,14 @@ type Finding struct {
 	GitHubURL   string // Direct GitHub URL to the line (for remote repositories)
 	GitLabURL   string // Direct GitLab URL to the line (for remote repositories)
 
+	// Optional, more precise location information. Zero values mean the
+	// information is not known; consumers must treat them as absent.
+	Column           int               `json:"column,omitempty"`
+	EndLine          int               `json:"end_line,omitempty"`
+	EndColumn        int               `json:"end_column,omitempty"`
+	YAMLPath         string            `json:"yaml_path,omitempty"`
+	RelatedLocations []RelatedLocation `json:"related_locations,omitempty"`
+
 	// Context fields for better AI analysis
 	Trigger     string `json:"trigger,omitempty"`      // Workflow trigger (e.g., "push", "pull_request", "workflow_dispatch")
 	RunnerType  string `json:"runner_type,omitempty"`  // Runner type (e.g., "ubuntu-latest", "self-hosted", "windows-latest")
@@ -264,6 +275,14 @@ type Finding struct {
 	AISkipped             bool    `json:"ai_skipped,omitempty"`               // Whether AI analysis was skipped
 	AISkipReason          string  `json:"ai_skip_reason,omitempty"`           // Reason AI analysis was skipped
 	AIRemediation         string  `json:"ai_remediation,omitempty"`           // AI-suggested remediation steps
+}
+
+// RelatedLocation points at another place that explains a finding, such as the
+// sink a tainted value reaches in a different file.
+type RelatedLocation struct {
+	FilePath   string `json:"file_path,omitempty"`
+	LineNumber int    `json:"line_number,omitempty"`
+	Message    string `json:"message,omitempty"`
 }
 
 // StandardRules returns the list of built-in security rules

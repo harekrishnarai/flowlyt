@@ -68,14 +68,18 @@ type ScanResultReport struct {
 	GeneratedByAST  int             `json:"astGeneratedCount"`
 }
 
-// ResultSummary provides a summary of the scan findings by severity
+// ResultSummary provides a summary of the scan findings by severity.
+// Suppressed and Baselined count findings removed by inline ignores and by a
+// baseline, respectively; they are not part of Total.
 type ResultSummary struct {
-	Critical int `json:"critical"`
-	High     int `json:"high"`
-	Medium   int `json:"medium"`
-	Low      int `json:"low"`
-	Info     int `json:"info"`
-	Total    int `json:"total"`
+	Critical   int `json:"critical"`
+	High       int `json:"high"`
+	Medium     int `json:"medium"`
+	Low        int `json:"low"`
+	Info       int `json:"info"`
+	Total      int `json:"total"`
+	Suppressed int `json:"suppressed"`
+	Baselined  int `json:"baselined"`
 }
 
 // Generator creates a formatted report from scan results
@@ -393,10 +397,19 @@ func (g *Generator) printSummaryCLI(w io.Writer) {
 
 	total := color.New(color.Bold).Sprintf("%d finding(s)", s.Total)
 	if len(parts) > 0 {
-		fmt.Fprintf(w, "%s   %s\n\n", total, strings.Join(parts, color.New(color.Faint).Sprint(" · ")))
+		fmt.Fprintf(w, "%s   %s\n", total, strings.Join(parts, color.New(color.Faint).Sprint(" · ")))
 	} else {
-		fmt.Fprintf(w, "%s\n\n", total)
+		fmt.Fprintf(w, "%s\n", total)
 	}
+
+	faint := color.New(color.Faint)
+	if s.Suppressed > 0 {
+		faint.Fprintf(w, "%d suppressed by inline ignore(s)\n", s.Suppressed)
+	}
+	if s.Baselined > 0 {
+		faint.Fprintf(w, "%d suppressed by baseline\n", s.Baselined)
+	}
+	fmt.Fprintln(w)
 }
 
 // severityColor returns the color style for a severity level.

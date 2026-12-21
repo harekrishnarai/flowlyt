@@ -273,3 +273,80 @@ func TestNormalizeFilePath(t *testing.T) {
 		})
 	}
 }
+
+func TestSARIFRichLocationMapping(t *testing.T) {
+	result := ScanResult{
+		Repository: "test-repo",
+		Findings: []rules.Finding{
+			{
+				RuleID:      "FLOW-LOC",
+				RuleName:    "Location Rule",
+				Description: "Location description",
+				Severity:    rules.High,
+				Category:    rules.InjectionAttack,
+				FilePath:    ".github/workflows/test.yml",
+				LineNumber:  10,
+				Column:      5,
+				EndLine:     12,
+				EndColumn:   9,
+				YAMLPath:    "jobs.build.steps[0].run",
+				RelatedLocations: []rules.RelatedLocation{
+					{FilePath: "action.yml", LineNumber: 7, Message: "sink reached here"},
+				},
+			},
+		},
+	}
+
+	generator := NewGenerator(result, "sarif", false, "")
+	report, err := generator.createSARIFReport()
+	if err != nil {
+		t.Fatalf("createSARIFReport() error: %v", err)
+	}
+	if len(report.Runs) != 1 || len(report.Runs[0].Results) != 1 {
+		t.Fatalf("expected one run with one result, got %+v", report.Runs)
+	}
+
+	found := report.Runs[0].Results[0]
+	if len(found.Locations) != 1 || found.Locations[0].PhysicalLocation == nil {
+		t.Fatalf("expected one physical location, got %+v", found.Locations)
+	}
+	region := found.Locations[0].PhysicalLocation.Region
+	if region == nil {
+		t.Fatal("expected a region")
+	}
+	checkInt := func(name string, got *int, want int) {
+		t.Helper()
+		if got == nil {
+			t.Errorf("%s is nil, want %d", name, want)
+			return
+		}
+		if *got != want {
+			t.Errorf("%s = %d, want %d", name, *got, want)
+		}
+	}
+	checkInt("startLine", region.StartLine, 10)
+	checkInt("startColumn", region.StartColumn, 5)
+	checkInt("endLine", region.EndLine, 12)
+	checkInt("endColumn", region.EndColumn, 9)
+
+	if len(found.RelatedLocations) != 1 {
+		t.Fatalf("expected one related location, got %d", len(found.RelatedLocations))
+	}
+	related := found.RelatedLocations[0]
+	if related.PhysicalLocation == nil || related.PhysicalLocation.ArtifactLocation == nil ||
+		related.PhysicalLocation.ArtifactLocation.URI == nil ||
+		*related.PhysicalLocation.ArtifactLocation.URI != "action.yml" {
+		t.Errorf("related location URI = %+v, want action.yml", related.PhysicalLocation)
+	}
+	if related.PhysicalLocation.Region == nil {
+		t.Fatal("expected related region")
+	}
+	checkInt("related startLine", related.PhysicalLocation.Region.StartLine, 7)
+	if related.Message == nil || related.Message.Text == nil || *related.Message.Text != "sink reached here" {
+		t.Errorf("related message = %+v, want %q", related.Message, "sink reached here")
+	}
+
+	if got := found.Properties["yamlPath"]; got != "jobs.build.steps[0].run" {
+		t.Errorf("yamlPath property = %v, want jobs.build.steps[0].run", got)
+	}
+}
