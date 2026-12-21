@@ -32,6 +32,7 @@ var knownCategories = map[Category]bool{
 	AccessControl:       true,
 	PrivilegeEscalation: true,
 	DataExposure:        true,
+	AIAgent:             true,
 }
 
 // Two spellings of the same concept previously coexisted, and code matching
