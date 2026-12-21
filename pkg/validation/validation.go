@@ -145,6 +145,10 @@ func (v *Validator) ValidateWorkflowFile(workflowPath string) error {
 		return nil // Empty path is valid
 	}
 
+	if workflowPath == "-" {
+		return nil // "-" reads the workflow from stdin
+	}
+
 	// Check if path is safe
 	if err := v.validatePathSafety(workflowPath); err != nil {
 		return errors.NewWorkflowError("Invalid workflow file path", err, workflowPath,

@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -36,6 +37,7 @@ import (
 	"github.com/harekrishnarai/flowlyt/v2/pkg/github"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/gitlab"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/linenum"
+	"github.com/harekrishnarai/flowlyt/v2/pkg/mcp"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/organization"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/policies"
@@ -46,6 +48,16 @@ import (
 )
 
 var version = constants.AppVersion
+
+// exitCodeError lets a command request a specific process exit code without
+// being treated as an application error.
+type exitCodeError struct {
+	code int
+}
+
+func (e *exitCodeError) Error() string {
+	return fmt.Sprintf("exit code %d", e.code)
+}
 
 func main() {
 	exitCode := 0
@@ -120,7 +132,7 @@ func main() {
 					&cli.StringFlag{
 						Name:    "output",
 						Aliases: []string{"o"},
-						Usage:   "Output format (cli, json, markdown, sarif)",
+						Usage:   "Output format (cli, json, jsonl, markdown, sarif)",
 						Value:   constants.DefaultOutputFormat,
 					},
 					&cli.StringFlag{
@@ -138,6 +150,10 @@ func main() {
 						Aliases: []string{"severity"},
 						Usage:   "Minimum severity level (info, low, medium, high, critical)",
 						Value:   constants.DefaultMinSeverity,
+					},
+					&cli.StringFlag{
+						Name:  "fail-on",
+						Usage: "Exit with code 2 if any finding is at or above this severity (info, low, medium, high, critical)",
 					},
 					&cli.Float64Flag{
 						Name:    "entropy-threshold",
@@ -353,16 +369,27 @@ func main() {
 				},
 				Action: analyzeOrgAction,
 			},
+			{
+				Name:   "mcp",
+				Usage:  "Run as a Model Context Protocol (MCP) server over stdio",
+				Action: mcpAction,
+			},
 		},
 	}
 
 	if err := app.Run(os.Args); err != nil {
-		if flowlytErr, ok := err.(*errors.FlowlytError); ok {
+		var exitErr *exitCodeError
+		if stderrors.As(err, &exitErr) {
+			// A non-zero exit requested by a flag (e.g. --fail-on) is not an
+			// application failure, so it is reported through the exit code only.
+			exitCode = exitErr.code
+		} else if flowlytErr, ok := err.(*errors.FlowlytError); ok {
 			fmt.Fprintf(os.Stderr, "%s\n", flowlytErr.UserFriendlyMessage())
+			exitCode = 1
 		} else {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			exitCode = 1
 		}
-		exitCode = 1
 	}
 }
 
@@ -374,6 +401,11 @@ func scanAction(c *cli.Context) error {
 // analyzeOrgAction handles the analyze-org command
 func analyzeOrgAction(c *cli.Context) error {
 	return analyzeOrganization(c, c.String("output-format"), c.String("output-file"))
+}
+
+// mcpAction runs the Model Context Protocol server on stdin/stdout.
+func mcpAction(c *cli.Context) error {
+	return mcp.NewServer(os.Stdin, os.Stdout, version).Serve()
 }
 
 // loadAndOverrideConfig loads configuration and applies CLI flag overrides
@@ -575,7 +607,15 @@ func findWorkflowFiles(workflowFile, repoLocalPath, platform string) ([]parser.W
 	var workflowFiles []parser.WorkflowFile
 	var err error
 
-	if workflowFile != "" {
+	if workflowFile == "-" {
+		// stdin is a stream, not a path: keep the display name stable so
+		// findings point at something meaningful.
+		fmt.Fprintln(os.Stderr, "Reading workflow from stdin...")
+		workflowFiles, err = parser.LoadWorkflowFromReader(os.Stdin, "stdin.yml")
+		if err != nil {
+			return nil, fmt.Errorf("failed to load workflow from stdin: %w", err)
+		}
+	} else if workflowFile != "" {
 		fmt.Printf("Scanning single workflow file %s...\n", workflowFile)
 		workflowFiles, err = parser.LoadSingleWorkflow(workflowFile)
 		if err != nil {
@@ -643,11 +683,19 @@ func prepareSecurityRules(c *cli.Context, cfg *config.Config, platform string) (
 
 // runAnalysis executes all analysis steps on the workflow files using concurrent processing
 func runAnalysis(c *cli.Context, workflowFiles []parser.WorkflowFile, standardRules []rules.Rule, policyEngine *policies.PolicyEngine, cfg *config.Config, repoURL string) ([]rules.Finding, error) { // Create concurrent processor configuration
+	// Progress lines are written to stdout, which would corrupt a JSONL
+	// stream, so they are disabled for that format.
+	showProgress := !c.Bool("no-progress")
+	if c.String("output") == constants.OutputFormatJSONL ||
+		(c.String("output") == constants.DefaultOutputFormat && cfg.Output.Format == constants.OutputFormatJSONL) {
+		showProgress = false
+	}
+
 	processorConfig := &concurrent.ProcessorConfig{
 		MaxWorkers:      c.Int("max-workers"),
 		WorkflowTimeout: time.Duration(c.Int("workflow-timeout")) * time.Second,
 		TotalTimeout:    time.Duration(c.Int("total-timeout")) * time.Second,
-		ShowProgress:    !c.Bool("no-progress"),
+		ShowProgress:    showProgress,
 		BufferSize:      100,
 	}
 
@@ -919,7 +967,7 @@ func enhanceFindingsWithAI(c *cli.Context, findings []rules.Finding, workflowFil
 }
 
 // processAndGenerateReport filters findings, generates reports, and prints summary
-func processAndGenerateReport(allFindings []rules.Finding, cfg *config.Config, outputFormat, outputFile string, startTime time.Time, workflowsCount, rulesCount int, repoLocalPath string, repoURL string, enableVulnIntel bool, verbose bool, astStats *astutil.Stats) error {
+func processAndGenerateReport(allFindings []rules.Finding, cfg *config.Config, outputFormat, outputFile string, startTime time.Time, workflowsCount, rulesCount int, repoLocalPath string, repoURL string, enableVulnIntel bool, verbose bool, astStats *astutil.Stats, failOn string) error {
 	// Filter findings based on configuration
 	filteredFindings := []rules.Finding{}
 	for _, finding := range allFindings {
@@ -1015,11 +1063,25 @@ func processAndGenerateReport(allFindings []rules.Finding, cfg *config.Config, o
 	}
 
 	// Print a concise completion line only for machine/file formats; the CLI
-	// report already prints its own header, duration, and summary.
-	if actualOutputFormat != constants.OutputFormatCLI {
+	// report already prints its own header, duration, and summary. JSONL is a
+	// strict line-oriented stream, so it gets no extra text at all.
+	if actualOutputFormat != constants.OutputFormatCLI && actualOutputFormat != constants.OutputFormatJSONL {
 		fmt.Printf("\nScan completed in %s — %d issue(s) (%d critical, %d high, %d medium, %d low, %d info)\n",
 			time.Since(startTime).Round(time.Millisecond),
 			summary.Total, summary.Critical, summary.High, summary.Medium, summary.Low, summary.Info)
+	}
+
+	if failOn != "" {
+		threshold := constants.SeverityLevels[strings.ToUpper(failOn)]
+		for _, finding := range sortedFindings {
+			level, known := constants.SeverityLevels[string(finding.Severity)]
+			if !known || level < threshold {
+				continue
+			}
+			fmt.Fprintf(os.Stderr, "Failing: %s (%s) in %s meets --fail-on %s\n",
+				finding.RuleID, finding.Severity, finding.FilePath, strings.ToUpper(failOn))
+			return &exitCodeError{code: 2}
+		}
 	}
 
 	return nil
@@ -1059,6 +1121,10 @@ func validateInputs(c *cli.Context, validator *validation.Validator, outputForma
 
 	// Validate severity level
 	if err := validator.ValidateSeverity(c.String("min-severity")); err != nil {
+		return err
+	}
+
+	if err := validator.ValidateSeverity(c.String("fail-on")); err != nil {
 		return err
 	}
 
@@ -1142,6 +1208,14 @@ func scan(c *cli.Context, outputFormat, outputFile string) error {
 		defer cleanup()
 	}
 
+	// JSONL is a strict line-oriented stream, so incidental progress text must
+	// not be written to stdout when it is the selected format.
+	effectiveFormat := cfg.Output.Format
+	if outputFormat != constants.DefaultOutputFormat {
+		effectiveFormat = outputFormat
+	}
+	machineOutput := effectiveFormat == constants.OutputFormatJSONL
+
 	// Find workflow files based on platform
 	workflowFiles, err := findWorkflowFiles(workflowFile, repoLocalPath, platform)
 	if err != nil {
@@ -1154,7 +1228,11 @@ func scan(c *cli.Context, outputFormat, outputFile string) error {
 	// organization command that scans many repositories in sequence.
 	defer linenum.DefaultCache().Reset()
 
-	fmt.Printf("Found %d workflow files.\n", len(workflowFiles))
+	if machineOutput {
+		fmt.Fprintf(os.Stderr, "Found %d workflow files.\n", len(workflowFiles))
+	} else {
+		fmt.Printf("Found %d workflow files.\n", len(workflowFiles))
+	}
 
 	// Extract and set repository owner from URL if available
 	if repoURL != "" {
@@ -1243,7 +1321,7 @@ func scan(c *cli.Context, outputFormat, outputFile string) error {
 	}
 
 	// Process results and generate report
-	return processAndGenerateReport(allFindings, cfg, outputFormat, outputFile, startTime, len(workflowFiles), len(standardRules), repoLocalPath, repoURL, c.Bool("enable-vuln-intel"), c.Bool("verbose"), astStats)
+	return processAndGenerateReport(allFindings, cfg, outputFormat, outputFile, startTime, len(workflowFiles), len(standardRules), repoLocalPath, repoURL, c.Bool("enable-vuln-intel"), c.Bool("verbose"), astStats, c.String("fail-on"))
 }
 
 // shouldIncludeSeverity checks if a finding should be included based on minimum severity

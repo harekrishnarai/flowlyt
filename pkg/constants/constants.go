@@ -42,6 +42,7 @@ const (
 	// Supported output formats
 	OutputFormatCLI      = "cli"
 	OutputFormatJSON     = "json"
+	OutputFormatJSONL    = "jsonl"
 	OutputFormatMarkdown = "markdown"
 	OutputFormatSARIF    = "sarif"
 
@@ -134,6 +135,7 @@ var SupportedPlatforms = []string{
 var SupportedOutputFormats = []string{
 	OutputFormatCLI,
 	OutputFormatJSON,
+	OutputFormatJSONL,
 	OutputFormatMarkdown,
 	OutputFormatSARIF,
 }

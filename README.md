@@ -49,6 +49,12 @@ flowlyt scan --repo ./my-repo
 flowlyt scan --workflow .github/workflows/ci.yml
 ```
 
+Use `-` to read the workflow from stdin:
+
+```bash
+cat .github/workflows/ci.yml | flowlyt scan --workflow -
+```
+
 ### Scan a remote repository
 
 ```bash
@@ -78,8 +84,34 @@ scanned content and the file links in the report use the given ref.
 
 ```bash
 flowlyt scan --repo ./my-repo --output json --output-file results.json
+flowlyt scan --repo ./my-repo --output jsonl --output-file results.jsonl
 flowlyt scan --repo ./my-repo --output sarif --output-file results.sarif
 ```
+
+`json` emits a single document, and `jsonl` emits one JSON object per finding
+followed by a summary object. Both carry `"schema_version": "flowlyt.finding.v1"`
+so consumers can rely on a versioned envelope.
+
+### Fail the scan on a severity threshold
+
+```bash
+flowlyt scan --repo ./my-repo --fail-on HIGH
+```
+
+With `--fail-on`, the command exits with code `2` when any finding is at or
+above the given severity (`info`, `low`, `medium`, `high`, `critical`). Without
+it, findings never change the exit code.
+
+### Run as an MCP server
+
+```bash
+flowlyt mcp
+```
+
+`flowlyt mcp` speaks the Model Context Protocol over stdio
+(newline-delimited JSON-RPC 2.0) and exposes three tools: `scan_workflow`,
+`scan_repo`, and `list_rules`. Logs go to stderr, so stdout stays a clean
+protocol stream.
 
 ## How It Works
 

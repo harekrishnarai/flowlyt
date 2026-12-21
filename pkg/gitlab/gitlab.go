@@ -60,6 +60,23 @@ type GitLabJob struct {
 	Environment  map[string]interface{}   `yaml:"environment"`
 }
 
+// ParseGitLabWorkflowContent parses GitLab CI YAML into the common workflow
+// representation. It is the in-memory counterpart of [FindGitLabWorkflows],
+// used when the content comes from stdin or an MCP request.
+func ParseGitLabWorkflowContent(content []byte, path string) (parser.WorkflowFile, error) {
+	gitlabWorkflow := GitLabWorkflow{}
+	if err := yaml.Unmarshal(content, &gitlabWorkflow); err != nil {
+		return parser.WorkflowFile{}, fmt.Errorf("failed to parse GitLab CI file %s: %w", path, err)
+	}
+
+	return parser.WorkflowFile{
+		Path:     path,
+		Name:     filepath.Base(path),
+		Content:  content,
+		Workflow: convertGitLabToWorkflow(gitlabWorkflow),
+	}, nil
+}
+
 // FindGitLabWorkflows searches for GitLab CI/CD files in a repository
 func FindGitLabWorkflows(repoPath string) ([]parser.WorkflowFile, error) {
 	var workflows []parser.WorkflowFile

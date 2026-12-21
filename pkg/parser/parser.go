@@ -18,6 +18,7 @@ package parser
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -168,6 +169,32 @@ func ParseWorkflowYAML(workflow *WorkflowFile) error {
 
 	workflow.Workflow = parsedWorkflow
 	return nil
+}
+
+// LoadWorkflowFromReader reads and parses a workflow from an arbitrary reader.
+// It is the stdin-friendly counterpart of [LoadSingleWorkflow]: no filesystem
+// access is involved and the caller supplies the display name used in findings.
+func LoadWorkflowFromReader(r io.Reader, name string) ([]WorkflowFile, error) {
+	content, err := io.ReadAll(r)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read workflow: %w", err)
+	}
+
+	if name == "" {
+		name = "stdin.yml"
+	}
+
+	workflow := Workflow{}
+	if err := yaml.Unmarshal(content, &workflow); err != nil {
+		return nil, fmt.Errorf("failed to parse workflow %s: %w", name, err)
+	}
+
+	return []WorkflowFile{{
+		Path:     name,
+		Name:     filepath.Base(name),
+		Content:  content,
+		Workflow: workflow,
+	}}, nil
 }
 
 // LoadSingleWorkflow loads and parses a single workflow file

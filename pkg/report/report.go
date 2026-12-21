@@ -52,6 +52,7 @@ type FindingReport struct {
 
 // ScanResultReport represents the JSON report with enriched findings.
 type ScanResultReport struct {
+	SchemaVersion   string          `json:"schema_version"`
 	Repository      string          `json:"repository"`
 	ScanTime        time.Time       `json:"scanTime"`
 	Duration        time.Duration   `json:"duration"`
@@ -106,6 +107,8 @@ func (g *Generator) Generate() error {
 		return g.generateCLIReport()
 	case "json":
 		return g.generateJSONReport()
+	case "jsonl":
+		return g.generateJSONLReport()
 	case "markdown":
 		return g.generateMarkdownReport()
 	case "sarif":
@@ -391,6 +394,7 @@ func severityColor(sev rules.Severity) *color.Color {
 func (g *Generator) generateJSONReport() error {
 	// Sanitize file paths to avoid temp/local prefixes
 	report := ScanResultReport{
+		SchemaVersion:   SchemaVersionFinding,
 		Repository:      g.Result.Repository,
 		ScanTime:        g.Result.ScanTime,
 		Duration:        g.Result.Duration,
