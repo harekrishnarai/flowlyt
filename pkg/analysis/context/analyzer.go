@@ -147,6 +147,12 @@ func (ca *ContextAnalyzer) adjustDefault(severity string, ctx *WorkflowContext) 
 
 // adjustBroadPermissions adjusts severity for BROAD_PERMISSIONS findings
 func (ca *ContextAnalyzer) adjustBroadPermissions(baseSeverity string, ctx *WorkflowContext) string {
+	// An explicit write-all grant is the finding the rule exists to report.
+	// The workflow's apparent read-only intent must never downgrade it.
+	if grantsWriteAll(ctx.GrantedPerms) {
+		return baseSeverity
+	}
+
 	// If workflow is read-only and doesn't need permissions, downgrade to INFO
 	if ctx.Intent.IsReadOnly() && ctx.PermissionNeeds.IsEmpty() {
 		return "INFO"
@@ -243,6 +249,12 @@ func (ca *ContextAnalyzer) adjustInjection(baseSeverity string, ctx *WorkflowCon
 func (ca *ContextAnalyzer) ShouldSuppress(ruleID string, ctx *WorkflowContext) bool {
 	switch ruleID {
 	case "BROAD_PERMISSIONS":
+		// An explicit write-all grant is never suppressed: a workflow that
+		// asks for every write permission is the rule's target regardless of
+		// what its steps appear to need.
+		if grantsWriteAll(ctx.GrantedPerms) {
+			return false
+		}
 		// Suppress for read-only workflows with no permission needs
 		return ctx.Intent.IsReadOnly() && ctx.PermissionNeeds.IsEmpty()
 
@@ -255,6 +267,13 @@ func (ca *ContextAnalyzer) ShouldSuppress(ruleID string, ctx *WorkflowContext) b
 	default:
 		return false
 	}
+}
+
+// grantsWriteAll reports whether the granted permissions include an explicit
+// write-all grant, at workflow or job level (stored under the "_all" key by
+// PermissionAnalyzer.GetGrantedPermissions).
+func grantsWriteAll(granted map[string]string) bool {
+	return strings.EqualFold(granted["_all"], "write-all")
 }
 
 // GetRiskScore calculates a numeric risk score (0-100) for a workflow

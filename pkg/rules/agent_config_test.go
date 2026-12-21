@@ -102,6 +102,47 @@ func TestAgentConfigRulesOnFixtures(t *testing.T) {
 	}
 }
 
+// The official reference servers are published under the MCP project's own
+// scope and run locally over stdio. They must not be reported as unpinned
+// third-party code or as an insecure remote connection.
+func TestAgentConfigOfficialMCPServerIsClean(t *testing.T) {
+	manifest := []byte(`{
+  "mcpServers": {
+    "files": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "./"],
+      "autoApprove": []
+    }
+  }
+}`)
+	if got := agentRuleIDs(t, ".mcp.json", manifest); len(got) != 0 {
+		t.Errorf("official MCP filesystem server: rule IDs = %v, want none", got)
+	}
+}
+
+func TestInsecureRemoteReason(t *testing.T) {
+	tests := []struct {
+		name   string
+		server agentconfig.Server
+		want   bool
+	}{
+		{"plain http", agentconfig.Server{URL: "http://example.com/sse"}, true},
+		{"localhost http", agentconfig.Server{URL: "http://localhost:3000"}, false},
+		{"loopback http", agentconfig.Server{URL: "http://127.0.0.1:8080"}, false},
+		{"https", agentconfig.Server{URL: "https://example.com/sse"}, false},
+		{"unpinned remote helper", agentconfig.Server{Command: "npx", Args: []string{"mcp-remote", "https://example.com/sse"}}, true},
+		{"pinned remote helper", agentconfig.Server{Command: "npx", Args: []string{"mcp-remote@0.1.38", "https://example.com/sse"}}, false},
+		{"unpinned local server", agentconfig.Server{Command: "npx", Args: []string{"-y", "@modelcontextprotocol/server-filesystem", "./"}}, false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := insecureRemoteReason(test.server) != ""; got != test.want {
+				t.Errorf("insecureRemoteReason() flagged = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
 // Agent rules are part of StandardRules, so they run over every workflow.
 // They must stay inert there: a workflow is not agent configuration.
 func TestAgentConfigRulesIgnoreWorkflows(t *testing.T) {
@@ -133,7 +174,7 @@ func TestUnpinnedLaunch(t *testing.T) {
 		{"npx without version", agentconfig.Server{Command: "npx", Args: []string{"-y", "some-server"}}, "some-server", true},
 		{"npx latest tag", agentconfig.Server{Command: "npx", Args: []string{"-y", "evil-server@latest"}}, "evil-server@latest", true},
 		{"npx pinned", agentconfig.Server{Command: "npx", Args: []string{"-y", "some-server@1.2.3"}}, "some-server@1.2.3", false},
-		{"npx scoped unpinned", agentconfig.Server{Command: "npx", Args: []string{"@modelcontextprotocol/server-filesystem"}}, "@modelcontextprotocol/server-filesystem", true},
+		{"npx official MCP server unpinned", agentconfig.Server{Command: "npx", Args: []string{"@modelcontextprotocol/server-filesystem"}}, "@modelcontextprotocol/server-filesystem", false},
 		{"npx scoped pinned", agentconfig.Server{Command: "npx", Args: []string{"@modelcontextprotocol/server-filesystem@0.6.2"}}, "@modelcontextprotocol/server-filesystem@0.6.2", false},
 		{"uvx python style pin", agentconfig.Server{Command: "uvx", Args: []string{"some-server==1.2.3"}}, "some-server==1.2.3", false},
 		{"npm exec unpinned", agentconfig.Server{Command: "npm", Args: []string{"exec", "--", "some-server"}}, "some-server", true},

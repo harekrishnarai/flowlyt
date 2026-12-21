@@ -654,6 +654,43 @@ jobs:
 	}
 }
 
+// An explicit write-all must survive context-aware suppression: the workflow is
+// read-only in intent, but it asks for every write permission, which is exactly
+// what BROAD_PERMISSIONS reports.
+func TestBroadPermissionsWriteAllIsReported(t *testing.T) {
+	wf := makeWorkflow(t, `name: vuln-permissions
+on: push
+permissions: write-all
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo hi
+`)
+
+	findings, err := rules.NewRuleEngine(nil).ExecuteRules(wf, rules.StandardRules())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var found *rules.Finding
+	for i := range findings {
+		if findings[i].RuleID == "BROAD_PERMISSIONS" {
+			found = &findings[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("BROAD_PERMISSIONS not reported for permissions: write-all, got: %v", findingIDs(findings))
+	}
+	if found.LineNumber != 3 {
+		t.Errorf("BROAD_PERMISSIONS LineNumber = %d, want 3", found.LineNumber)
+	}
+	if found.Severity != rules.Critical {
+		t.Errorf("BROAD_PERMISSIONS Severity = %s, want %s", found.Severity, rules.Critical)
+	}
+}
+
 // TestRunnerLabelMatrixExpression verifies that dynamic matrix runner expressions
 // (e.g. runs-on: ${{ matrix.os }}) do not produce RUNNER_LABEL_VALIDATION findings.
 func TestRunnerLabelMatrixExpression(t *testing.T) {

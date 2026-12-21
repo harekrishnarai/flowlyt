@@ -165,8 +165,16 @@ func (a *PermissionAnalyzer) GetGrantedPermissions(workflow *parser.Workflow) ma
 		}
 	}
 
-	// Note: Job-level permissions would need to be checked per-job
-	// For now, we check workflow-level which is more common
+	// Job-level write-all overrides are as broad as the workflow-level
+	// shorthand, and a job can grant it even when the workflow is read-only.
+	// Record it under the same "_all" key so broad-permission suppression
+	// cannot hide it.
+	for _, job := range workflow.Jobs {
+		if permsStr, ok := job.Permissions.(string); ok && strings.EqualFold(permsStr, "write-all") {
+			granted["_all"] = "write-all"
+			break
+		}
+	}
 
 	return granted
 }

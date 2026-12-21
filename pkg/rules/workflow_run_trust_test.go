@@ -73,7 +73,17 @@ jobs:
 
 	findings := rules.CheckWorkflowRunTrust(workflow)
 
-	if !hasRuleID(findings, "WORKFLOW_RUN_ARTIFACT_UNTRUSTED") {
+	found := false
+	for _, f := range findings {
+		if f.RuleID != "WORKFLOW_RUN_ARTIFACT_UNTRUSTED" {
+			continue
+		}
+		found = true
+		if f.LineNumber != 13 {
+			t.Errorf("WORKFLOW_RUN_ARTIFACT_UNTRUSTED LineNumber = %d, want 13 (the uses: line)", f.LineNumber)
+		}
+	}
+	if !found {
 		t.Errorf("expected WORKFLOW_RUN_ARTIFACT_UNTRUSTED finding, got: %v", findingIDs(findings))
 	}
 }

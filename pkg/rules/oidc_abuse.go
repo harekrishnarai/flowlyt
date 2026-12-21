@@ -158,7 +158,11 @@ func checkOIDCOverpermission(workflow parser.WorkflowFile) []Finding {
 
 		lineNumber := 0
 		if len(workflow.Content) > 0 {
-			if res := linenum.NewLineMapper(workflow.Content).FindLineNumber(linenum.FindPattern{Value: "id-token"}); res != nil {
+			mapper := linenum.NewLineMapper(workflow.Content)
+			if res := mapper.FindLineNumber(linenum.FindPattern{Value: "id-token"}); res != nil {
+				lineNumber = res.LineNumber
+			} else if res := mapper.FindLineNumber(linenum.FindPattern{Key: "permissions", Value: "write-all"}); res != nil {
+				// write-all shorthand grants id-token without naming it.
 				lineNumber = res.LineNumber
 			}
 		}

@@ -19,6 +19,7 @@ package rules
 import (
 	"strings"
 
+	"github.com/harekrishnarai/flowlyt/v2/pkg/linenum"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 )
 
@@ -49,6 +50,7 @@ func CheckWorkflowRunTrust(workflow parser.WorkflowFile) []Finding {
 // Without run_id, an attacker who can trigger the parent workflow controls the artifact content.
 func checkWRT001(workflow parser.WorkflowFile) []Finding {
 	var findings []Finding
+	lineMapper := linenum.NewLineMapper(workflow.Content)
 
 	for jobName, job := range workflow.Workflow.Jobs {
 		for _, step := range job.Steps {
@@ -71,6 +73,7 @@ func checkWRT001(workflow parser.WorkflowFile) []Finding {
 				FilePath:    workflow.Path,
 				JobName:     jobName,
 				StepName:    step.Name,
+				LineNumber:  stepLine(lineMapper, step),
 				Evidence:    truncateWRT("step uses: " + step.Uses + " — no run_id in with: block"),
 			})
 		}
@@ -84,6 +87,7 @@ func checkWRT001(workflow parser.WorkflowFile) []Finding {
 // allow the artifact to inject arbitrary environment variables or PATH entries.
 func checkWRT002(workflow parser.WorkflowFile) []Finding {
 	var findings []Finding
+	lineMapper := linenum.NewLineMapper(workflow.Content)
 
 	for jobName, job := range workflow.Workflow.Jobs {
 		if !jobHasArtifactDownload(job) {
@@ -109,6 +113,7 @@ func checkWRT002(workflow parser.WorkflowFile) []Finding {
 					FilePath:    workflow.Path,
 					JobName:     jobName,
 					StepName:    step.Name,
+					LineNumber:  stepLine(lineMapper, step),
 					Evidence:    truncateWRT(step.Run),
 				})
 			}
@@ -123,9 +128,11 @@ func checkWRT002(workflow parser.WorkflowFile) []Finding {
 // a compromised artifact (e.g., it could push code, create releases, or modify issues).
 func checkWRT003(workflow parser.WorkflowFile) []Finding {
 	var findings []Finding
+	lineMapper := linenum.NewLineMapper(workflow.Content)
 
 	for jobName, job := range workflow.Workflow.Jobs {
-		if !jobHasArtifactDownload(job) {
+		downloadStep, ok := artifactDownloadStep(job)
+		if !ok {
 			continue
 		}
 
@@ -139,7 +146,8 @@ func checkWRT003(workflow parser.WorkflowFile) []Finding {
 				Remediation: "Apply least-privilege permissions. If the job must download artifacts, restrict permissions to read-only. Consider separating the artifact download into a job with minimal permissions from the privileged processing step.",
 				FilePath:    workflow.Path,
 				JobName:     jobName,
-				StepName:    "",
+				StepName:    downloadStep.Name,
+				LineNumber:  stepLine(lineMapper, downloadStep),
 				Evidence:    "job has artifact download step and write-level permissions",
 			})
 		}
@@ -182,12 +190,35 @@ func isWorkflowRunTrigger(workflow parser.WorkflowFile) bool {
 
 // jobHasArtifactDownload returns true if any step in the job uses a known artifact download action.
 func jobHasArtifactDownload(job parser.Job) bool {
+	_, ok := artifactDownloadStep(job)
+	return ok
+}
+
+// artifactDownloadStep returns the first artifact download step in the job.
+func artifactDownloadStep(job parser.Job) (parser.Step, bool) {
 	for _, step := range job.Steps {
 		if isArtifactDownloadStep(step) {
-			return true
+			return step, true
 		}
 	}
-	return false
+	return parser.Step{}, false
+}
+
+// stepLine resolves the line of a step's directive: its `uses:` entry for an
+// action step, or the first line of its `run:` script for a shell step. It
+// returns 0 when the step cannot be located, which callers treat as unknown.
+func stepLine(mapper *linenum.LineMapper, step parser.Step) int {
+	key, value := "uses", step.Uses
+	if value == "" {
+		key, value = "run", firstNonEmptyLine(step.Run)
+	}
+	if value == "" {
+		return 0
+	}
+	if result := mapper.FindLineNumber(linenum.FindPattern{Key: key, Value: value}); result != nil {
+		return result.LineNumber
+	}
+	return 0
 }
 
 // isArtifactDownloadStep returns true if the step's uses field refers to an artifact download action.
