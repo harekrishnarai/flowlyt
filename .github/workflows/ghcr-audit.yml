@@ -1,0 +1,27 @@
+name: Audit Flowlyt container retention
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 5 1 * *'
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  audit:
+    if: github.repository == 'harekrishnarai/flowlyt'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: List old unreferenced builds without deleting anything
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/ghcr.py | tee "$RUNNER_TEMP/ghcr-audit.txt"
+          head -1 "$RUNNER_TEMP/ghcr-audit.txt" >> "$GITHUB_STEP_SUMMARY"
+        shell: bash

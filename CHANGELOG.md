@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+Planned for **v2.3.0**. Use a source build until the release is published.
+
+### Added
+
+- Run `flowlyt mcp` for local `scan_repo`, `scan_workflow` and `list_rules` tools. Install the optional review skill with `npx skills add harekrishnarai/flowlyt --skill flowlyt`.
+- Scan supported MCP manifests and agent instructions alongside CI configuration. Review automatic approvals, unpinned servers, literal secrets and suspicious instructions.
+- Read workflows from stdin with `--workflow -`, stream JSONL records, compare baselines, and use `--fail-on` to exit 2 on findings at or above a threshold. Ordinary scans remain non-gating by default.
+- Trace inputs through job outputs and local calls. Review release caches, runner selection, workflow permissions, job secrets and checkout credentials. A final checkout retaining credentials is an INFO hardening note, not a reported leak.
+
+### Changed
+
+- Keep machine reports separate from diagnostics, improve finding locations and reduce repeated analysis. JSON and JSONL identify the finding schema as `flowlyt.finding.v1`.
+- The composite action verifies a downloaded scanner in the runner's temporary directory. It no longer runs a binary supplied in the checked-out project. Use an explicit CLI installation if you need a fixed scanner version.
+- Release automation checks the source version and notes, signs binaries and publishes one multi-platform image per release. Binary verification bundles complement the detached signatures and certificates.
+
+---
+
 ## [2.2.0] - 2026-08-08
 
 Corrective release. The GitHub Action failed on every default invocation in
