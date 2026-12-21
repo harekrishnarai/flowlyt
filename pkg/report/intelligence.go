@@ -104,6 +104,10 @@ func (ig *IntelligenceGenerator) GenerateWithIntelligence() error {
 		return ig.generateIntelligenceJSONReport(intelReport)
 	case "markdown":
 		return ig.generateIntelligenceMarkdownReport(intelReport)
+	case "jsonl":
+		// JSONL has no intelligence envelope; the standard stream is still a
+		// valid, line-oriented report.
+		return ig.Generator.generateJSONLReport()
 	case "sarif":
 		return ig.generateIntelligenceSARIFReport(intelReport)
 	default:
@@ -195,39 +199,59 @@ func (ig *IntelligenceGenerator) generateIntelligenceCLIReport(report Intelligen
 		return err
 	}
 
+	// Append the intelligence section to the same destination as the report.
+	w := ig.out
+	var closers []func() error
+	if ig.FilePath != "" {
+		file, err := os.OpenFile(ig.FilePath, os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			return fmt.Errorf("failed to open report for append: %w", err)
+		}
+		w = file
+		closers = append(closers, file.Close)
+	}
+	closeAll := func() error {
+		for _, close := range closers {
+			if err := close(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	// Add intelligence section
-	fmt.Println()
-	fmt.Println("🧠 VULNERABILITY INTELLIGENCE")
-	fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "🧠 VULNERABILITY INTELLIGENCE")
+	fmt.Fprintln(w, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 
 	intel := report.VulnerabilityIntelligence
-	fmt.Printf("Data Source:          %s\n", intel.DataSource)
-	fmt.Printf("Queries Performed:    %d\n", intel.QueriesPerformed)
-	fmt.Printf("Vulnerabilities Found: %d\n", intel.VulnerabilitiesFound)
-	fmt.Printf("High-Risk Findings:   %d\n", intel.HighRiskFindings)
+	fmt.Fprintf(w, "Data Source:          %s\n", intel.DataSource)
+	fmt.Fprintf(w, "Queries Performed:    %d\n", intel.QueriesPerformed)
+	fmt.Fprintf(w, "Vulnerabilities Found: %d\n", intel.VulnerabilitiesFound)
+	fmt.Fprintf(w, "High-Risk Findings:   %d\n", intel.HighRiskFindings)
 
 	if len(intel.CVEsFound) > 0 {
-		fmt.Printf("CVEs Identified:      %s\n", strings.Join(intel.CVEsFound, ", "))
+		fmt.Fprintf(w, "CVEs Identified:      %s\n", strings.Join(intel.CVEsFound, ", "))
 	}
 
 	// Intelligence levels summary
 	if len(report.IntelligenceSummary.IntelligenceLevels) > 0 {
-		fmt.Println("\nIntelligence Levels:")
+		fmt.Fprintln(w, "\nIntelligence Levels:")
 		for level, count := range report.IntelligenceSummary.IntelligenceLevels {
-			fmt.Printf("  %s: %d\n", level, count)
+			fmt.Fprintf(w, "  %s: %d\n", level, count)
 		}
 	}
 
 	// Risk score distribution
 	if len(report.IntelligenceSummary.RiskScoreDistribution) > 0 {
-		fmt.Println("\nRisk Score Distribution:")
+		fmt.Fprintln(w, "\nRisk Score Distribution:")
 		for scoreRange, count := range report.IntelligenceSummary.RiskScoreDistribution {
-			fmt.Printf("  %s: %d\n", scoreRange, count)
+			fmt.Fprintf(w, "  %s: %d\n", scoreRange, count)
 		}
 	}
 
-	fmt.Println()
-	return nil
+	fmt.Fprintln(w)
+	return closeAll()
 }
 
 // generateIntelligenceJSONReport generates an enhanced JSON report
@@ -242,9 +266,11 @@ func (ig *IntelligenceGenerator) generateIntelligenceJSONReport(report Intellige
 		if err != nil {
 			return fmt.Errorf("failed to write intelligence JSON report to file: %w", err)
 		}
-		fmt.Printf("Intelligence-enhanced JSON report written to %s\n", ig.FilePath)
+		fmt.Fprintf(os.Stderr, "Intelligence-enhanced JSON report written to %s\n", ig.FilePath)
 	} else {
-		fmt.Println(string(data))
+		if _, err := fmt.Fprintln(ig.out, string(data)); err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -307,9 +333,11 @@ func (ig *IntelligenceGenerator) generateIntelligenceMarkdownReport(report Intel
 		if err := file.Close(); err != nil {
 			return fmt.Errorf("failed to close markdown file: %w", err)
 		}
-		fmt.Printf("Intelligence section appended to %s\n", ig.FilePath)
+		fmt.Fprintf(os.Stderr, "Intelligence section appended to %s\n", ig.FilePath)
 	} else {
-		fmt.Print(content)
+		if _, err := fmt.Fprint(ig.out, content); err != nil {
+			return err
+		}
 	}
 
 	return nil

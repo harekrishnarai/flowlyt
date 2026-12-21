@@ -78,10 +78,10 @@ func (g *Generator) generateJSONLReport() error {
 		if err := os.WriteFile(g.FilePath, buf.Bytes(), 0644); err != nil {
 			return fmt.Errorf("failed to write JSONL report to file: %w", err)
 		}
-		fmt.Printf("JSONL report written to %s\n", g.FilePath)
+		fmt.Fprintf(os.Stderr, "JSONL report written to %s\n", g.FilePath)
 		return nil
 	}
 
-	_, err := os.Stdout.Write(buf.Bytes())
+	_, err := g.out.Write(buf.Bytes())
 	return err
 }

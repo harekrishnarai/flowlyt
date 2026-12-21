@@ -19,6 +19,7 @@ package organization
 import (
 	"context"
 	"fmt"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -118,7 +119,7 @@ func (a *Analyzer) AnalyzeOrganization(ctx context.Context, orgName string, filt
 	}
 
 	if a.progress {
-		fmt.Printf("📦 Discovered %d repositories in organization '%s'\n", len(repositories), orgName)
+		fmt.Fprintf(os.Stderr, "📦 Discovered %d repositories in organization '%s'\n", len(repositories), orgName)
 	}
 
 	// Analyze repositories concurrently
@@ -184,9 +185,9 @@ func (a *Analyzer) analyzeRepositoriesConcurrently(ctx context.Context, reposito
 			completed++
 
 			if a.progress {
-				fmt.Printf("\r🔍 Analyzed repositories: %d/%d", completed, len(repositories))
+				fmt.Fprintf(os.Stderr, "\r🔍 Analyzed repositories: %d/%d", completed, len(repositories))
 				if completed == len(repositories) {
-					fmt.Println() // New line when complete
+					fmt.Fprintln(os.Stderr) // New line when complete
 				}
 			}
 

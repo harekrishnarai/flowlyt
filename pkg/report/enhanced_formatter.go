@@ -25,6 +25,7 @@ import (
 	"github.com/fatih/color"
 
 	"github.com/harekrishnarai/flowlyt/v2/pkg/rules"
+	"github.com/harekrishnarai/flowlyt/v2/pkg/terminal"
 )
 
 // EnhancedFinding wraps a finding with additional formatting context
@@ -422,10 +423,14 @@ func (ef *EnhancedFormatter) FormatBoxedFinding(finding rules.Finding, number in
 	output.WriteString(finding.RuleName)
 	boxStyle.Fprint(&output, " ")
 
-	// Calculate padding
-	width := 80
+	// Calculate padding from the actual terminal width, measuring display
+	// cells so emoji and CJK text do not overflow the box.
+	width := terminal.Default().Width()
+	if width < 20 {
+		width = 80
+	}
 	content := fmt.Sprintf(" [%s] %s ", strings.ToUpper(string(finding.Severity)), finding.RuleName)
-	padding := width - len(content) - 5
+	padding := width - terminal.DisplayWidth(content) - 5
 	if padding < 0 {
 		padding = 0
 	}

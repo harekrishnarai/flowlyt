@@ -17,8 +17,10 @@ limitations under the License.
 package report
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -85,6 +87,7 @@ type Generator struct {
 	EnhancedFormatting bool               // Use enhanced formatting for CLI output
 	CLIStyle           string             // CLI style: "standard", "detailed", "compact", "boxed"
 	term               *terminal.Terminal // Intelligent terminal for xterm output
+	out                io.Writer          // Report destination (stdout by default)
 }
 
 // NewGenerator creates a new report generator
@@ -97,6 +100,7 @@ func NewGenerator(result ScanResult, format string, verbose bool, filePath strin
 		EnhancedFormatting: true,               // Enable enhanced formatting by default
 		CLIStyle:           "detailed",         // Use detailed style by default
 		term:               terminal.Default(), // Initialize intelligent terminal
+		out:                os.Stdout,
 	}
 }
 
@@ -122,28 +126,51 @@ func (g *Generator) Generate() error {
 // semgrep / scorecard): a short header, findings grouped by file with the
 // offending line and a fix hint, and a one-line summary.
 func (g *Generator) generateCLIReport() error {
+	var buf bytes.Buffer
+
+	prevNoColor := color.NoColor
+	if g.FilePath != "" {
+		// A file gets plain text: ANSI escapes would only be noise.
+		color.NoColor = true
+	}
+	g.renderCLIReport(&buf)
+	color.NoColor = prevNoColor
+
+	if g.FilePath != "" {
+		if err := os.WriteFile(g.FilePath, buf.Bytes(), 0644); err != nil {
+			return fmt.Errorf("failed to write CLI report to file: %w", err)
+		}
+		return nil
+	}
+
+	_, err := g.out.Write(buf.Bytes())
+	return err
+}
+
+// renderCLIReport writes the human-readable report to w.
+func (g *Generator) renderCLIReport(w io.Writer) {
 	dim := color.New(color.Faint)
 
 	// Header.
-	fmt.Println()
+	fmt.Fprintln(w)
 	title := color.New(color.Bold, color.FgHiCyan).Sprint("● Flowlyt")
 	if g.Result.Repository != "" {
-		fmt.Printf("%s  %s\n", title, dim.Sprint(g.Result.Repository))
+		fmt.Fprintf(w, "%s  %s\n", title, dim.Sprint(g.Result.Repository))
 	} else {
-		fmt.Println(title)
+		fmt.Fprintln(w, title)
 	}
 	meta := fmt.Sprintf("%d workflows · %d rules · scanned in %s",
 		g.Result.WorkflowsCount, g.Result.RulesCount, g.Result.Duration.Round(time.Millisecond))
 	if g.Result.SuppressedCount > 0 {
 		meta += fmt.Sprintf(" · %d suppressed (reachability)", g.Result.SuppressedCount)
 	}
-	dim.Println(meta)
+	dim.Fprintln(w, meta)
 
 	if len(g.Result.Findings) == 0 {
-		fmt.Println()
-		color.New(color.FgGreen, color.Bold).Println("  ✓ No security issues found")
-		fmt.Println()
-		return nil
+		fmt.Fprintln(w)
+		color.New(color.FgGreen, color.Bold).Fprintln(w, "  ✓ No security issues found")
+		fmt.Fprintln(w)
+		return
 	}
 
 	// Group findings by file (sorted). Findings keep their incoming severity order.
@@ -164,16 +191,15 @@ func (g *Generator) generateCLIReport() error {
 	fileStyle := color.New(color.Bold, color.FgCyan)
 	for _, path := range order {
 		findings := byFile[path]
-		fmt.Println()
-		fmt.Printf("%s  %s\n", fileStyle.Sprint(path), dim.Sprintf("%d finding(s)", len(findings)))
-		fmt.Println()
+		fmt.Fprintln(w)
+		fmt.Fprintf(w, "%s  %s\n", fileStyle.Sprint(path), dim.Sprintf("%d finding(s)", len(findings)))
+		fmt.Fprintln(w)
 		for _, f := range findings {
-			g.printFindingCLI(f)
+			g.printFindingCLI(w, f)
 		}
 	}
 
-	g.printSummaryCLI()
-	return nil
+	g.printSummaryCLI(w)
 }
 
 // cliWidth returns the wrap width for CLI text, clamped to a readable range.
@@ -200,7 +226,7 @@ const body = "      "
 
 // printFindingCLI renders one finding semgrep-style: a severity-marked header,
 // a wrapped description, a pinpointed code snippet, the link, and a fix hint.
-func (g *Generator) printFindingCLI(f rules.Finding) {
+func (g *Generator) printFindingCLI(w io.Writer, f rules.Finding) {
 	width := g.cliWidth()
 	textWidth := width - len(body)
 	sevC := severityColor(f.Severity)
@@ -213,43 +239,43 @@ func (g *Generator) printFindingCLI(f rules.Finding) {
 	if f.LineNumber > 0 {
 		header += "  " + color.New(color.Faint).Sprintf("line %d", f.LineNumber)
 	}
-	fmt.Println(header)
+	fmt.Fprintln(w, header)
 
 	// Description (wrapped).
 	for _, line := range wrapLines(f.Description, textWidth) {
-		fmt.Println(body + line)
+		fmt.Fprintln(w, body+line)
 	}
 
 	// Pinpointed code snippet with a line-number gutter.
-	g.printSnippet(f)
+	g.printSnippet(w, f)
 
 	// Link to the exact location.
 	if u := findingURL(f); u != "" {
-		color.New(color.Faint).Printf("%s%s %s\n", body, color.New(color.Faint).Sprint("↳"), u)
+		color.New(color.Faint).Fprintf(w, "%s%s %s\n", body, color.New(color.Faint).Sprint("↳"), u)
 	}
 
 	// Compact AI verdict.
 	if f.AIVerified {
 		switch {
 		case f.AIError != "":
-			color.New(color.FgMagenta).Println(body + "AI: analysis failed")
+			color.New(color.FgMagenta).Fprintln(w, body+"AI: analysis failed")
 		case f.AILikelyFalsePositive != nil && *f.AILikelyFalsePositive:
-			color.New(color.FgYellow).Printf("%sAI: likely false positive (%.0f%%)\n", body, f.AIConfidence*100)
+			color.New(color.FgYellow).Fprintf(w, "%sAI: likely false positive (%.0f%%)\n", body, f.AIConfidence*100)
 		case f.AILikelyFalsePositive != nil:
-			color.New(color.FgRed).Printf("%sAI: likely true positive (%.0f%%)\n", body, f.AIConfidence*100)
+			color.New(color.FgRed).Fprintf(w, "%sAI: likely true positive (%.0f%%)\n", body, f.AIConfidence*100)
 		}
 		if f.AIReasoning != "" && g.Verbose {
 			for _, line := range wrapLines("AI reasoning: "+f.AIReasoning, textWidth) {
-				fmt.Println(body + line)
+				fmt.Fprintln(w, body+line)
 			}
 		}
 	} else if f.AISkipped && g.Verbose {
-		color.New(color.Faint).Printf("%sAI: skipped (%s)\n", body, f.AISkipReason)
+		color.New(color.Faint).Fprintf(w, "%sAI: skipped (%s)\n", body, f.AISkipReason)
 	}
 
 	if g.Verbose && strings.TrimSpace(f.Evidence) != "" {
 		for _, line := range wrapLines("evidence: "+MaskSecrets(f.Evidence), textWidth) {
-			fmt.Println(body + line)
+			fmt.Fprintln(w, body+line)
 		}
 	}
 
@@ -259,20 +285,20 @@ func (g *Generator) printFindingCLI(f rules.Finding) {
 		label := color.New(color.FgCyan, color.Bold).Sprint("fix:")
 		for i, line := range wrapLines(f.Remediation, textWidth-5) {
 			if i == 0 {
-				fmt.Printf("%s%s %s\n", body, label, c.Sprint(line))
+				fmt.Fprintf(w, "%s%s %s\n", body, label, c.Sprint(line))
 			} else {
-				c.Printf("%s     %s\n", body, line) // align under text after "fix: "
+				c.Fprintf(w, "%s     %s\n", body, line) // align under text after "fix: "
 			}
 		}
 	}
 
-	fmt.Println() // separate findings
+	fmt.Fprintln(w) // separate findings
 }
 
 // printSnippet renders the source lines around a finding with a line-number
 // gutter, marking and highlighting the offending line. No-op when the source
 // cannot be read (e.g. line 0, or a cleaned-up clone).
-func (g *Generator) printSnippet(f rules.Finding) {
+func (g *Generator) printSnippet(w io.Writer, f rules.Finding) {
 	ctx := buildCodeContext(f.FilePath, f.LineNumber)
 	if ctx == nil || len(ctx.Lines) == 0 {
 		return
@@ -286,18 +312,18 @@ func (g *Generator) printSnippet(f rules.Finding) {
 		codeWidth = 20
 	}
 
-	fmt.Println()
+	fmt.Fprintln(w)
 	for _, ln := range ctx.Lines {
 		code := truncate(strings.ReplaceAll(ln.Content, "\t", "  "), codeWidth)
 		num := fmt.Sprintf("%*d", gutter, ln.Line)
 		if ln.Highlight {
-			fmt.Printf("%s%s %s %s %s\n",
+			fmt.Fprintf(w, "%s%s %s %s %s\n",
 				body, sevC.Sprint("❱"), sevC.Sprint(num), dim.Sprint("│"), color.New(color.Bold).Sprint(code))
 		} else {
-			fmt.Printf("%s  %s %s %s\n", body, dim.Sprint(num), dim.Sprint("│"), dim.Sprint(code))
+			fmt.Fprintf(w, "%s  %s %s %s\n", body, dim.Sprint(num), dim.Sprint("│"), dim.Sprint(code))
 		}
 	}
-	fmt.Println()
+	fmt.Fprintln(w)
 }
 
 // findingURL returns the platform link for a finding, if any.
@@ -308,15 +334,16 @@ func findingURL(f rules.Finding) string {
 	return f.GitLabURL
 }
 
-// truncate shortens s to width characters, adding an ellipsis when cut.
+// truncate shortens s to width display cells, adding an ellipsis when cut.
+// It works on runes so a multi-byte character is never split.
 func truncate(s string, width int) string {
-	if width <= 1 || len(s) <= width {
+	if width <= 1 || terminal.DisplayWidth(s) <= width {
 		return s
 	}
 	if width <= 3 {
-		return s[:width]
+		return terminal.TruncateDisplay(s, width, "")
 	}
-	return s[:width-1] + "…"
+	return terminal.TruncateDisplay(s, width, "…")
 }
 
 // wrapLines word-wraps s to width, preserving existing hard line breaks.
@@ -335,7 +362,7 @@ func wrapLines(s string, width int) []string {
 		}
 		cur := words[0]
 		for _, w := range words[1:] {
-			if len(cur)+1+len(w) > width {
+			if terminal.DisplayWidth(cur)+1+terminal.DisplayWidth(w) > width {
 				lines = append(lines, cur)
 				cur = w
 			} else {
@@ -348,9 +375,9 @@ func wrapLines(s string, width int) []string {
 }
 
 // printSummaryCLI prints the closing severity summary.
-func (g *Generator) printSummaryCLI() {
+func (g *Generator) printSummaryCLI(w io.Writer) {
 	s := g.Result.Summary
-	color.New(color.Faint).Println(strings.Repeat("─", g.cliWidth()))
+	color.New(color.Faint).Fprintln(w, strings.Repeat("─", g.cliWidth()))
 
 	parts := []string{}
 	addPart := func(n int, name string, sev rules.Severity) {
@@ -366,9 +393,9 @@ func (g *Generator) printSummaryCLI() {
 
 	total := color.New(color.Bold).Sprintf("%d finding(s)", s.Total)
 	if len(parts) > 0 {
-		fmt.Printf("%s   %s\n\n", total, strings.Join(parts, color.New(color.Faint).Sprint(" · ")))
+		fmt.Fprintf(w, "%s   %s\n\n", total, strings.Join(parts, color.New(color.Faint).Sprint(" · ")))
 	} else {
-		fmt.Printf("%s\n\n", total)
+		fmt.Fprintf(w, "%s\n\n", total)
 	}
 }
 
@@ -430,9 +457,11 @@ func (g *Generator) generateJSONReport() error {
 		if err != nil {
 			return fmt.Errorf("failed to write JSON report to file: %w", err)
 		}
-		fmt.Printf("JSON report written to %s\n", g.FilePath)
+		fmt.Fprintf(os.Stderr, "JSON report written to %s\n", g.FilePath)
 	} else {
-		fmt.Println(string(data))
+		if _, err := fmt.Fprintln(g.out, string(data)); err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -599,24 +628,31 @@ func (g *Generator) generateMarkdownReport() error {
 		if err != nil {
 			return fmt.Errorf("failed to write Markdown report to file: %w", err)
 		}
-		fmt.Printf("Markdown report written to %s\n", g.FilePath)
+		fmt.Fprintf(os.Stderr, "Markdown report written to %s\n", g.FilePath)
 	} else {
-		fmt.Println(markdownBuilder.String())
+		if _, err := fmt.Fprintln(g.out, markdownBuilder.String()); err != nil {
+			return err
+		}
 	}
 
 	return nil
 }
 
-// MaskSecrets masks sensitive information in the evidence field of a finding
+// MaskSecrets masks sensitive information in the evidence field of a finding.
+// It indexes runes, not bytes, so masking never emits invalid UTF-8.
 func MaskSecrets(evidence string) string {
+	runes := []rune(evidence)
+
 	// If the evidence is short, return as is
-	if len(evidence) < 12 {
+	if len(runes) < 12 {
 		return evidence
 	}
 
 	// Otherwise, mask the middle part
 	visible := 4 // Number of characters to show at the beginning and end
-	return evidence[:visible] + strings.Repeat("*", len(evidence)-visible*2) + evidence[len(evidence)-visible:]
+	return string(runes[:visible]) +
+		strings.Repeat("*", len(runes)-visible*2) +
+		string(runes[len(runes)-visible:])
 }
 
 // CalculateSummary computes the summary statistics for scan findings

@@ -174,22 +174,31 @@ func (pb *ProgressBar) render() {
 		output.WriteString(" ")
 	}
 
-	// Calculate progress
-	percent := float64(pb.current) / float64(pb.total) * 100
-	filled := int(float64(pb.width) * float64(pb.current) / float64(pb.total))
-	if filled > pb.width {
-		filled = pb.width
+	// Calculate progress. A zero (or negative) total must not divide by zero
+	// or produce a negative repeat count.
+	percent := 0.0
+	filled := 0
+	width := pb.width
+	if width < 0 {
+		width = 0
+	}
+	if pb.total > 0 {
+		percent = float64(pb.current) / float64(pb.total) * 100
+		filled = int(float64(width) * float64(pb.current) / float64(pb.total))
+	}
+	if filled > width {
+		filled = width
+	}
+	if filled < 0 {
+		filled = 0
 	}
 
-	// Draw progress bar
+	// Draw progress bar. The filled and empty parts are built separately so a
+	// multi-byte fill character is never sliced in the middle of a rune.
 	barStyle := NewStyle().WithForeground(pb.style.Color)
 	output.WriteString(pb.style.LeftBracket)
-
-	bar := strings.Repeat(pb.style.FilledChar, filled) +
-		strings.Repeat(pb.style.EmptyChar, pb.width-filled)
-
-	output.WriteString(pb.terminal.applyStyle(bar[:filled], barStyle))
-	output.WriteString(bar[filled:])
+	output.WriteString(pb.terminal.applyStyle(strings.Repeat(pb.style.FilledChar, filled), barStyle))
+	output.WriteString(strings.Repeat(pb.style.EmptyChar, width-filled))
 	output.WriteString(pb.style.RightBracket)
 
 	// Percentage
@@ -303,12 +312,15 @@ func (s *Spinner) Start() *Spinner {
 	}
 	s.running = true
 	s.stopCh = make(chan struct{})
+	message := s.message
+	interval := s.interval
+	stopCh := s.stopCh
 	s.mu.Unlock()
 
 	if !s.terminal.IsTTY() {
 		// Just print the message once if not a TTY
-		if s.message != "" {
-			s.terminal.Println(s.message)
+		if message != "" {
+			s.terminal.Println(message)
 		}
 		return s
 	}
@@ -316,12 +328,12 @@ func (s *Spinner) Start() *Spinner {
 	s.terminal.HideCursor()
 
 	go func() {
-		ticker := time.NewTicker(s.interval)
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 
 		for {
 			select {
-			case <-s.stopCh:
+			case <-stopCh:
 				return
 			case <-ticker.C:
 				s.render()
@@ -353,24 +365,21 @@ func (s *Spinner) Stop() {
 func (s *Spinner) Success(message string) {
 	s.Stop()
 	style := NewStyle().WithForeground(ColorSuccess).WithBold()
-	s.terminal.PrintStyled("✓ ", style)
-	s.terminal.Println(message)
+	s.terminal.Println(s.terminal.applyStyle("✓ ", style) + message)
 }
 
 // Fail stops the spinner and shows a failure message
 func (s *Spinner) Fail(message string) {
 	s.Stop()
 	style := NewStyle().WithForeground(ColorError).WithBold()
-	s.terminal.PrintStyled("✗ ", style)
-	s.terminal.Println(message)
+	s.terminal.Println(s.terminal.applyStyle("✗ ", style) + message)
 }
 
 // Warning stops the spinner and shows a warning message
 func (s *Spinner) Warning(message string) {
 	s.Stop()
 	style := NewStyle().WithForeground(ColorWarning).WithBold()
-	s.terminal.PrintStyled("⚠ ", style)
-	s.terminal.Println(message)
+	s.terminal.Println(s.terminal.applyStyle("⚠ ", style) + message)
 }
 
 // render draws the current frame of the spinner
@@ -378,17 +387,11 @@ func (s *Spinner) render() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.terminal.ClearLine()
-
-	// Draw spinner frame
+	// Draw spinner frame and message as a single write so concurrent
+	// spinners sharing this terminal cannot interleave mid-line.
 	frame := s.frames[s.frame%len(s.frames)]
-	styledFrame := s.terminal.applyStyle(frame, s.style)
-	s.terminal.Print(styledFrame + " ")
-
-	// Draw message
-	if s.message != "" {
-		s.terminal.Print(s.message)
-	}
+	line := "\r\x1b[K" + s.terminal.applyStyle(frame, s.style) + " " + s.message
+	s.terminal.Print(line)
 
 	s.frame++
 }

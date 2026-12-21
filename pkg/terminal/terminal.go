@@ -145,13 +145,25 @@ func (t *Terminal) detect() {
 		}
 	}
 
-	// Detect color level
+	// Detect color level. Colors only make sense on a terminal unless the
+	// caller explicitly forces them (FORCE_COLOR), which is useful for CI
+	// logs that are not attached to a TTY.
 	t.colorLevel = detectColorLevel()
+	if !t.isTTY && !forceColor() {
+		t.colorLevel = ColorLevelNone
+	}
+}
+
+// forceColor reports whether FORCE_COLOR asks for color output regardless of
+// whether the destination is a terminal.
+func forceColor() bool {
+	value := os.Getenv("FORCE_COLOR")
+	return value != "" && value != "0"
 }
 
 // detectColorLevel determines the terminal's color capability
 func detectColorLevel() ColorLevel {
-	// Check NO_COLOR environment variable
+	// NO_COLOR always wins, even over FORCE_COLOR.
 	if os.Getenv("NO_COLOR") != "" {
 		return ColorLevelNone
 	}
@@ -159,6 +171,12 @@ func detectColorLevel() ColorLevel {
 	// Check TERM environment variable
 	term := os.Getenv("TERM")
 	colorTerm := os.Getenv("COLORTERM")
+	forced := forceColor()
+
+	// A dumb terminal cannot display color unless the caller forces it.
+	if term == "dumb" && !forced {
+		return ColorLevelNone
+	}
 
 	// True color support
 	if colorTerm == "truecolor" || colorTerm == "24bit" {
@@ -181,6 +199,9 @@ func detectColorLevel() ColorLevel {
 
 	// Basic color support
 	if term != "" && term != "dumb" {
+		return ColorLevelBasic
+	}
+	if forced {
 		return ColorLevelBasic
 	}
 
@@ -219,37 +240,43 @@ func (t *Terminal) IsTTY() bool {
 
 // Print writes formatted text to the terminal
 func (t *Terminal) Print(text string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	fmt.Fprint(t.out, text)
 }
 
 // Println writes formatted text with a newline to the terminal
 func (t *Terminal) Println(text string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	fmt.Fprintln(t.out, text)
 }
 
 // Printf writes formatted text to the terminal
 func (t *Terminal) Printf(format string, args ...interface{}) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	fmt.Fprintf(t.out, format, args...)
 }
 
 // PrintStyled writes styled text to the terminal
 func (t *Terminal) PrintStyled(text string, style Style) {
-	if t.colorLevel == ColorLevelNone || !t.isTTY {
-		fmt.Fprint(t.out, text)
+	if t.colorLevel == ColorLevelNone {
+		t.Print(text)
 		return
 	}
 
-	fmt.Fprint(t.out, t.applyStyle(text, style))
+	t.Print(t.applyStyle(text, style))
 }
 
 // PrintlnStyled writes styled text with a newline to the terminal
 func (t *Terminal) PrintlnStyled(text string, style Style) {
-	if t.colorLevel == ColorLevelNone || !t.isTTY {
-		fmt.Fprintln(t.out, text)
+	if t.colorLevel == ColorLevelNone {
+		t.Println(text)
 		return
 	}
 
-	fmt.Fprintln(t.out, t.applyStyle(text, style))
+	t.Println(t.applyStyle(text, style))
 }
 
 // Error writes to stderr
@@ -469,7 +496,7 @@ func (t *Terminal) DrawBox(width, height int, title string) {
 	// Top border with title
 	t.Print(BoxTopLeft)
 	if title != "" {
-		titleLen := len(title) + 2
+		titleLen := DisplayWidth(title) + 2
 		if titleLen < width-2 {
 			t.Print(" " + title + " ")
 			t.Print(strings.Repeat(BoxHorizontal, width-titleLen-2))
@@ -494,18 +521,16 @@ func (t *Terminal) DrawBox(width, height int, title string) {
 	t.Println(BoxBottomRight)
 }
 
-// Truncate truncates text to fit the terminal width
+// Truncate truncates text to fit the terminal width, measuring display cells
+// so multi-byte runes are never split.
 func (t *Terminal) Truncate(text string, maxWidth int) string {
 	if maxWidth <= 0 {
 		maxWidth = t.Width()
 	}
-	if len(text) <= maxWidth {
-		return text
-	}
 	if maxWidth < 4 {
-		return text[:maxWidth]
+		return truncateCells(text, maxWidth)
 	}
-	return text[:maxWidth-3] + "..."
+	return TruncateDisplay(text, maxWidth, "...")
 }
 
 // Wrap wraps text to fit the terminal width
@@ -524,7 +549,7 @@ func (t *Terminal) Wrap(text string, width int) []string {
 	for _, word := range words {
 		if currentLine == "" {
 			currentLine = word
-		} else if len(currentLine)+1+len(word) <= width {
+		} else if DisplayWidth(currentLine)+1+DisplayWidth(word) <= width {
 			currentLine += " " + word
 		} else {
 			lines = append(lines, currentLine)

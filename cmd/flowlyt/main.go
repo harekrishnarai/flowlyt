@@ -21,8 +21,10 @@ import (
 	stderrors "errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/urfave/cli/v2"
@@ -65,18 +67,28 @@ func main() {
 	defer func() {
 		if r := recover(); r != nil {
 			if strings.Contains(fmt.Sprintf("%v", r), "flag redefined") {
-				fmt.Fprintf(os.Stderr, "❌ CLI Configuration Error: Duplicate flag definition detected.\n")
+				fmt.Fprintf(os.Stderr, "flowlyt: error: CLI configuration error: duplicate flag definition detected\n")
 				fmt.Fprintf(os.Stderr, "This is a bug in Flowlyt. Please report this issue at:\n")
 				fmt.Fprintf(os.Stderr, "https://github.com/harekrishnarai/flowlyt/issues\n\n")
 				fmt.Fprintf(os.Stderr, "Error details: %v\n", r)
 			} else {
-				fmt.Fprintf(os.Stderr, "❌ Unexpected error: %v\n", r)
+				fmt.Fprintf(os.Stderr, "flowlyt: error: %v\n", r)
 				fmt.Fprintf(os.Stderr, "Please report this issue at: https://github.com/harekrishnarai/flowlyt/issues\n")
 			}
 			os.Exit(1)
 		}
 		os.Exit(exitCode)
 	}()
+
+	// A broken pipe (e.g. `flowlyt scan ... | head`) is a normal end of output,
+	// not a crash. Ignoring SIGPIPE lets the write return EPIPE so the command
+	// can unwind and run its deferred cleanup.
+	signal.Ignore(syscall.SIGPIPE)
+
+	// Canceling on interrupt lets in-flight scans stop, return, and run their
+	// deferred temporary-directory cleanup before the process exits.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	app := &cli.App{
 		Name:    constants.AppName,
@@ -170,10 +182,6 @@ func main() {
 						Name:    "verbose",
 						Aliases: []string{"v"},
 						Usage:   "Enable verbose output",
-					},
-					&cli.BoolFlag{
-						Name:  "no-banner",
-						Usage: "Disable banner output",
 					},
 					&cli.IntFlag{
 						Name:    "max-workers",
@@ -377,17 +385,26 @@ func main() {
 		},
 	}
 
-	if err := app.Run(os.Args); err != nil {
+	if err := app.RunContext(ctx, os.Args); err != nil {
 		var exitErr *exitCodeError
-		if stderrors.As(err, &exitErr) {
+		switch {
+		case stderrors.As(err, &exitErr):
 			// A non-zero exit requested by a flag (e.g. --fail-on) is not an
 			// application failure, so it is reported through the exit code only.
 			exitCode = exitErr.code
-		} else if flowlytErr, ok := err.(*errors.FlowlytError); ok {
-			fmt.Fprintf(os.Stderr, "%s\n", flowlytErr.UserFriendlyMessage())
-			exitCode = 1
-		} else {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		case stderrors.Is(err, context.Canceled):
+			// Interrupted: cleanup has already run, report the conventional code.
+			exitCode = 130
+		case stderrors.Is(err, syscall.EPIPE):
+			// The consumer closed the pipe; nothing left to report.
+			exitCode = 0
+		default:
+			var flowlytErr *errors.FlowlytError
+			if stderrors.As(err, &flowlytErr) {
+				fmt.Fprintf(os.Stderr, "%s\n", flowlytErr.UserFriendlyMessage())
+			} else {
+				fmt.Fprintf(os.Stderr, "flowlyt: error: %v\n", err)
+			}
 			exitCode = 1
 		}
 	}
@@ -453,14 +470,11 @@ func acquireRepository(c *cli.Context, repoURL, repoPath, platform string) (stri
 			// Check if URL is actually GitLab
 			if gitlab.IsGitLabURL(repoURL) {
 				platform = constants.PlatformGitLab
-				fmt.Printf("Auto-detected GitLab repository, switching to GitLab platform\n")
+				statusf("Auto-detected GitLab repository, switching to GitLab platform\n")
 			}
 		}
 
-		fmt.Printf("⚡ Fetching workflow files from %s...\n", repoURL)
-
-		// Use intelligent terminal for better output
-		term := terminal.Default()
+		statusf("⚡ Fetching workflow files from %s...\n", repoURL)
 
 		var workflowContents map[string][]byte
 		var err error
@@ -481,9 +495,9 @@ func acquireRepository(c *cli.Context, repoURL, repoPath, platform string) (stri
 			}
 			ref := c.String("ref")
 			if ref != "" {
-				fmt.Printf("Downloading workflow files from GitHub repository: %s/%s (ref: %s)\n", owner, repo, ref)
+				statusf("Downloading workflow files from GitHub repository: %s/%s (ref: %s)\n", owner, repo, ref)
 			} else {
-				fmt.Printf("Downloading workflow files from GitHub repository: %s/%s\n", owner, repo)
+				statusf("Downloading workflow files from GitHub repository: %s/%s\n", owner, repo)
 			}
 			workflowContents, err = ghClient.GetWorkflowFilesContents(owner, repo, ref)
 			if err != nil {
@@ -497,7 +511,7 @@ func acquireRepository(c *cli.Context, repoURL, repoPath, platform string) (stri
 				return "", nil, fmt.Errorf("no workflow files found in repository %s/%s", owner, repo)
 			}
 
-			fmt.Printf("✅ Successfully fetched %d workflow files\n", len(workflowContents))
+			statusf("✅ Successfully fetched %d workflow files\n", len(workflowContents))
 
 			// Dependabot configuration lives outside .github/workflows, so it
 			// must be fetched separately. Its absence is normal and must not
@@ -507,7 +521,7 @@ func acquireRepository(c *cli.Context, repoURL, repoPath, platform string) (stri
 					content, found, err := ghClient.GetFileContent(owner, repo, candidate, ref)
 					if err != nil {
 						if c.Bool("verbose") {
-							fmt.Printf("⚠️  Could not fetch %s: %v\n", candidate, err)
+							statusf("⚠️  Could not fetch %s: %v\n", candidate, err)
 						}
 						break
 					}
@@ -539,7 +553,7 @@ func acquireRepository(c *cli.Context, repoURL, repoPath, platform string) (stri
 
 			repoLocalPath = tempDir
 			cleanup = func() {
-				term.Info(fmt.Sprintf("Cleaning up temporary directory %s...", repoLocalPath))
+				statusf("Cleaning up temporary directory %s...\n", repoLocalPath)
 				os.RemoveAll(repoLocalPath)
 			}
 
@@ -548,9 +562,9 @@ func acquireRepository(c *cli.Context, repoURL, repoPath, platform string) (stri
 			// but requires separate implementation. This could be added in a future enhancement.
 			ref := c.String("ref")
 			if ref != "" {
-				term.Info(fmt.Sprintf("Cloning GitLab repository: %s (ref: %s)...", repoURL, ref))
+				statusf("Cloning GitLab repository: %s (ref: %s)...\n", repoURL, ref)
 			} else {
-				term.Info(fmt.Sprintf("Cloning GitLab repository: %s...", repoURL))
+				statusf("Cloning GitLab repository: %s...\n", repoURL)
 			}
 			gitlabInstance := c.String("gitlab-instance")
 			client, err := gitlab.NewClient(gitlabInstance)
@@ -568,7 +582,7 @@ func acquireRepository(c *cli.Context, repoURL, repoPath, platform string) (stri
 			tempDirFlag := c.String("temp-dir")
 			if tempDirFlag == "" {
 				cleanup = func() {
-					term.Info(fmt.Sprintf("Cleaning up temporary directory %s...", repoLocalPath))
+					statusf("Cleaning up temporary directory %s...\n", repoLocalPath)
 					os.RemoveAll(repoLocalPath)
 				}
 			}
@@ -616,7 +630,7 @@ func findWorkflowFiles(workflowFile, repoLocalPath, platform string) ([]parser.W
 			return nil, fmt.Errorf("failed to load workflow from stdin: %w", err)
 		}
 	} else if workflowFile != "" {
-		fmt.Printf("Scanning single workflow file %s...\n", workflowFile)
+		statusf("Scanning single workflow file %s...\n", workflowFile)
 		workflowFiles, err = parser.LoadSingleWorkflow(workflowFile)
 		if err != nil {
 			return nil, fmt.Errorf("failed to load workflow file: %w", err)
@@ -624,10 +638,10 @@ func findWorkflowFiles(workflowFile, repoLocalPath, platform string) ([]parser.W
 	} else {
 		switch platform {
 		case constants.PlatformGitHub:
-			fmt.Printf("Scanning GitHub Actions workflows in %s...\n", repoLocalPath)
+			statusf("Scanning GitHub Actions workflows in %s...\n", repoLocalPath)
 			workflowFiles, err = parser.FindWorkflows(repoLocalPath)
 		case constants.PlatformGitLab:
-			fmt.Printf("Scanning GitLab CI/CD pipelines in %s...\n", repoLocalPath)
+			statusf("Scanning GitLab CI/CD pipelines in %s...\n", repoLocalPath)
 			workflowFiles, err = gitlab.FindGitLabWorkflows(repoLocalPath)
 		default:
 			return nil, errors.ErrUnsupportedPlatform(platform, constants.SupportedPlatforms)
@@ -702,8 +716,12 @@ func runAnalysis(c *cli.Context, workflowFiles []parser.WorkflowFile, standardRu
 	// Create processor
 	processor := concurrent.NewConcurrentProcessor(processorConfig)
 
-	// Create context for cancellation
-	ctx := context.Background()
+	// Inherit the process context so an interrupt cancels the scan and lets
+	// deferred cleanup run.
+	ctx := c.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	// Process workflows concurrently
 	findings, err := processor.ProcessWorkflows(ctx, workflowFiles, standardRules, policyEngine, cfg)
@@ -722,7 +740,7 @@ func runAnalysis(c *cli.Context, workflowFiles []parser.WorkflowFile, standardRu
 				if detectedBranch, err := ghClient.GetDefaultBranch(owner, repo); err == nil && detectedBranch != "" {
 					branch = detectedBranch
 					if c.Bool("verbose") {
-						fmt.Printf("🔍 Auto-detected default branch: %s\n", branch)
+						statusf("🔍 Auto-detected default branch: %s\n", branch)
 					}
 				} else {
 					// Fallback to main if detection fails
@@ -747,7 +765,7 @@ func runAnalysis(c *cli.Context, workflowFiles []parser.WorkflowFile, standardRu
 				if detectedBranch := gitlab.FetchGitLabDefaultBranch(instanceURL, owner, repo); detectedBranch != "" {
 					branch = detectedBranch
 					if c.Bool("verbose") {
-						fmt.Printf("🔍 Auto-detected default branch: %s\n", branch)
+						statusf("🔍 Auto-detected default branch: %s\n", branch)
 					}
 				} else {
 					// GitLab typically uses 'main' or 'master'
@@ -785,7 +803,7 @@ func runDependabotAnalysis(c *cli.Context, repoLocalPath string, cfg *config.Con
 	}
 
 	if c.Bool("verbose") {
-		fmt.Printf("Found %d Dependabot configuration file(s).\n", len(configFiles))
+		statusf("Found %d Dependabot configuration file(s).\n", len(configFiles))
 	}
 
 	findings := dependabot.CheckAll(configFiles, cfg)
@@ -846,7 +864,7 @@ func enhanceFindingsWithAI(c *cli.Context, findings []rules.Finding, workflowFil
 		return nil, err
 	}
 
-	fmt.Printf("🤖 Initializing AI analysis with %s...\n", aiProvider)
+	statusf("🤖 Initializing AI analysis with %s...\n", aiProvider)
 
 	// Create AI configuration
 	aiConfig := ai.Config{
@@ -874,7 +892,7 @@ func enhanceFindingsWithAI(c *cli.Context, findings []rules.Finding, workflowFil
 	})
 	defer analyzer.Close()
 
-	fmt.Printf("🔍 Analyzing %d findings with AI...\n", len(findings))
+	statusf("🔍 Analyzing %d findings with AI...\n", len(findings))
 
 	// Analyze findings
 	ctx := context.Background()
@@ -951,7 +969,7 @@ func enhanceFindingsWithAI(c *cli.Context, findings []rules.Finding, workflowFil
 	}
 
 	if suppressed > 0 || demoted > 0 || resevered > 0 {
-		fmt.Printf("🤖 AI verdicts applied: %d suppressed, %d demoted to INFO, %d re-severitied\n",
+		statusf("🤖 AI verdicts applied: %d suppressed, %d demoted to INFO, %d re-severitied\n",
 			suppressed, demoted, resevered)
 	}
 
@@ -961,7 +979,7 @@ func enhanceFindingsWithAI(c *cli.Context, findings []rules.Finding, workflowFil
 	if modelName == "" {
 		modelName = ai.GetDefaultModel(aiConfig.Provider)
 	}
-	ai.PrintAISummary(terminal.Default(), summary, client.GetProvider(), modelName)
+	ai.PrintAISummary(terminal.New(os.Stderr, os.Stderr), summary, client.GetProvider(), modelName)
 
 	return resultFindings, nil
 }
@@ -1034,22 +1052,15 @@ func processAndGenerateReport(allFindings []rules.Finding, cfg *config.Config, o
 		actualOutputFile = outputFile
 	}
 
-	// Generate report
-	timestamp := time.Now().Format("20060102-150405")
-
-	if actualOutputFormat == constants.OutputFormatJSON || actualOutputFormat == constants.OutputFormatMarkdown {
-		fileExt := "." + actualOutputFormat
-		if actualOutputFile == "" {
-			actualOutputFile = "flowlyt-report-" + timestamp + fileExt
-		}
-	}
+	// Generate report. Machine formats go to stdout unless --output-file was
+	// explicitly given; they never write an implicit timestamped file.
 
 	// Use intelligence-enhanced reporting if enabled
 	if enableVulnIntel {
 		intelGenerator := report.NewIntelligenceGenerator(result, actualOutputFormat, verbose, actualOutputFile, true)
 		if err := intelGenerator.GenerateWithIntelligence(); err != nil {
 			// Fall back to standard reporting on error
-			fmt.Printf("Warning: Intelligence-enhanced reporting failed, falling back to standard report: %v\n", err)
+			statusf("Warning: Intelligence-enhanced reporting failed, falling back to standard report: %v\n", err)
 			reportGenerator := report.NewGenerator(result, actualOutputFormat, verbose, actualOutputFile)
 			if err := reportGenerator.Generate(); err != nil {
 				return fmt.Errorf("failed to generate report: %w", err)
@@ -1066,7 +1077,7 @@ func processAndGenerateReport(allFindings []rules.Finding, cfg *config.Config, o
 	// report already prints its own header, duration, and summary. JSONL is a
 	// strict line-oriented stream, so it gets no extra text at all.
 	if actualOutputFormat != constants.OutputFormatCLI && actualOutputFormat != constants.OutputFormatJSONL {
-		fmt.Printf("\nScan completed in %s — %d issue(s) (%d critical, %d high, %d medium, %d low, %d info)\n",
+		statusf("\nScan completed in %s — %d issue(s) (%d critical, %d high, %d medium, %d low, %d info)\n",
 			time.Since(startTime).Round(time.Millisecond),
 			summary.Total, summary.Critical, summary.High, summary.Medium, summary.Low, summary.Info)
 	}
@@ -1208,14 +1219,6 @@ func scan(c *cli.Context, outputFormat, outputFile string) error {
 		defer cleanup()
 	}
 
-	// JSONL is a strict line-oriented stream, so incidental progress text must
-	// not be written to stdout when it is the selected format.
-	effectiveFormat := cfg.Output.Format
-	if outputFormat != constants.DefaultOutputFormat {
-		effectiveFormat = outputFormat
-	}
-	machineOutput := effectiveFormat == constants.OutputFormatJSONL
-
 	// Find workflow files based on platform
 	workflowFiles, err := findWorkflowFiles(workflowFile, repoLocalPath, platform)
 	if err != nil {
@@ -1228,11 +1231,7 @@ func scan(c *cli.Context, outputFormat, outputFile string) error {
 	// organization command that scans many repositories in sequence.
 	defer linenum.DefaultCache().Reset()
 
-	if machineOutput {
-		fmt.Fprintf(os.Stderr, "Found %d workflow files.\n", len(workflowFiles))
-	} else {
-		fmt.Printf("Found %d workflow files.\n", len(workflowFiles))
-	}
+	statusf("Found %d workflow files.\n", len(workflowFiles))
 
 	// Extract and set repository owner from URL if available
 	if repoURL != "" {
@@ -1242,7 +1241,7 @@ func scan(c *cli.Context, outputFormat, outputFile string) error {
 				workflowFiles[i].RepositoryOwner = owner
 			}
 			if c.Bool("verbose") {
-				fmt.Printf("🔍 Repository owner detected: %s\n", owner)
+				statusf("🔍 Repository owner detected: %s\n", owner)
 			}
 		}
 	}
@@ -1264,7 +1263,7 @@ func scan(c *cli.Context, outputFormat, outputFile string) error {
 			return fmt.Errorf("failed to load policy files: %w", err)
 		}
 
-		fmt.Printf("Loaded %d policy files.\n", len(policyFiles))
+		statusf("Loaded %d policy files.\n", len(policyFiles))
 		policyEngine = policies.NewPolicyEngine(policyFiles)
 	}
 
@@ -1282,7 +1281,7 @@ func scan(c *cli.Context, outputFormat, outputFile string) error {
 		if err != nil {
 			// A malformed or unreadable Dependabot file must not fail the whole
 			// scan; the workflow findings are still valid and worth reporting.
-			fmt.Printf("⚠️  Skipping Dependabot analysis: %v\n", err)
+			statusf("⚠️  Skipping Dependabot analysis: %v\n", err)
 		} else {
 			allFindings = append(allFindings, dependabotFindings...)
 		}
@@ -1294,7 +1293,7 @@ func scan(c *cli.Context, outputFormat, outputFile string) error {
 	if len(astInsights) > 0 {
 		// Filter unreachable findings using AST reachability analysis
 		if filteredFindings, suppressed := astutil.FilterFindingsByReachability(astInsights, allFindings); suppressed > 0 {
-			fmt.Printf("✨ AST Reachability: suppressed %d unreachable findings\n", suppressed)
+			statusf("✨ AST Reachability: suppressed %d unreachable findings\n", suppressed)
 			allFindings = filteredFindings
 			astStats.SuppressedReachability = suppressed
 		} else {
@@ -1382,15 +1381,15 @@ func analyzeOrganization(c *cli.Context, outputFormat, outputFile string) error 
 	// Provide feedback about authentication method
 	if authSource != "no authentication found" {
 		if !c.Bool("no-progress") {
-			fmt.Printf("🔑 Authentication: Using %s\n", authSource)
+			statusf("🔑 Authentication: Using %s\n", authSource)
 		}
 	} else {
 		if !c.Bool("no-progress") {
-			fmt.Printf("⚠️  Warning: No GitHub authentication found. Using unauthenticated access (rate limited).\n")
-			fmt.Printf("   For better performance and private repo access, consider:\n")
-			fmt.Printf("   - Running 'gh auth login' to authenticate GitHub CLI\n")
-			fmt.Printf("   - Or setting GITHUB_TOKEN environment variable\n")
-			fmt.Printf("   - Or using --token flag\n\n")
+			statusf("⚠️  Warning: No GitHub authentication found. Using unauthenticated access (rate limited).\n")
+			statusf("   For better performance and private repo access, consider:\n")
+			statusf("   - Running 'gh auth login' to authenticate GitHub CLI\n")
+			statusf("   - Or setting GITHUB_TOKEN environment variable\n")
+			statusf("   - Or using --token flag\n\n")
 		}
 	}
 
@@ -1461,51 +1460,10 @@ Original error: %s`, err.Error())
 
 	// Enhance findings with AI analysis if requested
 	if c.String("ai") != "" && len(orgResult.RepositoryResults) > 0 {
-		err = enhanceOrgResultsWithAI(c, orgResult)
-		if err != nil {
-			fmt.Printf("⚠️  Warning: AI analysis failed: %v\n", err)
-			fmt.Printf("   Continuing with original findings...\n")
+		if aiErr := enhanceOrgResultsWithAI(c, orgResult); aiErr != nil {
+			statusf("⚠️  Warning: AI analysis failed: %v\n", aiErr)
+			statusf("   Continuing with original findings...\n")
 		}
-	}
-	if err != nil {
-		// Provide helpful error messages for common authentication issues
-		if strings.Contains(err.Error(), "404 Not Found") {
-			return fmt.Errorf(`failed to analyze organization '%s': organization not found or access denied
-
-Possible solutions:
-1. Verify the organization name is correct
-2. Check if the organization is private and you have access
-3. Provide a GitHub token with appropriate permissions:
-   - Use flag: --token YOUR_TOKEN
-   - Or set environment variable: export GITHUB_TOKEN=YOUR_TOKEN
-   
-To create a GitHub token:
-   1. Go to https://github.com/settings/tokens
-   2. Click "Generate new token" -> "Generate new token (classic)"
-   3. Select scopes: 'repo' (for private repos) or 'public_repo' (for public repos)
-   4. Copy the token and use it with --token flag
-
-Original error: %s`, orgName, err.Error())
-		}
-		if strings.Contains(err.Error(), "401 Unauthorized") {
-			return fmt.Errorf(`authentication failed: invalid or expired GitHub token
-
-Please check your token and ensure it has the correct permissions:
-   - For public repositories: 'public_repo' scope
-   - For private repositories: 'repo' scope
-
-Original error: %s`, err.Error())
-		}
-		if strings.Contains(err.Error(), "403 Forbidden") {
-			return fmt.Errorf(`access forbidden: token lacks required permissions
-
-Your GitHub token needs additional permissions:
-   - For organization access: 'read:org' scope
-   - For private repositories: 'repo' scope
-
-Original error: %s`, err.Error())
-		}
-		return fmt.Errorf("failed to analyze organization: %w", err)
 	}
 
 	// Generate report
@@ -1514,8 +1472,13 @@ Original error: %s`, err.Error())
 
 // generateOrganizationReport creates and outputs the organization analysis report
 func generateOrganizationReport(result *organization.OrganizationResult, outputFormat, outputFile string, summaryOnly bool) error {
-	// TODO: Implement proper organization reporting
-	// For now, just print basic information
+	// Machine formats (and an explicit output file) go through the shared
+	// report generator so the organization command honors the same flags as
+	// a scan: --output-format selects the document and --output-file its
+	// destination.
+	if outputFormat != constants.OutputFormatCLI || outputFile != "" {
+		return report.NewGenerator(organizationScanResult(result), outputFormat, false, outputFile).Generate()
+	}
 
 	fmt.Printf("\n🏢 Organization Analysis Report: %s\n", result.Organization)
 	fmt.Printf("📊 Scan completed in: %v\n", result.Duration)
@@ -1596,6 +1559,38 @@ func generateOrganizationReport(result *organization.OrganizationResult, outputF
 
 	fmt.Printf("\n✨ Organization analysis complete!\n")
 	return nil
+}
+
+// organizationScanResult flattens organization results into the shared report
+// shape used by every output format.
+func organizationScanResult(result *organization.OrganizationResult) report.ScanResult {
+	var findings []rules.Finding
+	workflows := 0
+	rulesCount := 0
+	for _, repoResult := range result.RepositoryResults {
+		findings = append(findings, repoResult.Findings...)
+		workflows += repoResult.WorkflowsCount
+		if repoResult.RulesCount > rulesCount {
+			rulesCount = repoResult.RulesCount
+		}
+	}
+	findings = report.DeduplicateFindings(findings)
+
+	return report.ScanResult{
+		Repository:     result.Organization,
+		ScanTime:       result.ScanTime,
+		Duration:       result.Duration,
+		WorkflowsCount: workflows,
+		RulesCount:     rulesCount,
+		Findings:       findings,
+		Summary:        report.CalculateSummary(findings),
+	}
+}
+
+// statusf writes a human progress line to stderr so stdout stays reserved for
+// the report document, whatever its format.
+func statusf(format string, args ...interface{}) {
+	fmt.Fprintf(os.Stderr, format, args...)
 }
 
 // enhanceOrgResultsWithAI performs AI analysis on all findings in organization results

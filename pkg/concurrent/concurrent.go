@@ -19,9 +19,12 @@ package concurrent
 import (
 	"context"
 	"fmt"
+	"os"
 	"runtime"
 	"sync"
 	"time"
+
+	"golang.org/x/term"
 
 	"github.com/harekrishnarai/flowlyt/v2/pkg/config"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
@@ -100,13 +103,18 @@ func (pr *ProgressReporter) Update(workflowName string) {
 
 	pr.Completed++
 
-	if pr.showProgress {
-		percentage := float64(pr.Completed) / float64(pr.Total) * 100
-		fmt.Printf("\r🔍 Analyzing workflows... [%d/%d] (%.1f%%) - %s",
+	// Progress is a status line, never part of the report: write it to stderr
+	// and only when stderr is a terminal, so it cannot pollute piped output.
+	if pr.showProgress && term.IsTerminal(int(os.Stderr.Fd())) {
+		percentage := 0.0
+		if pr.Total > 0 {
+			percentage = float64(pr.Completed) / float64(pr.Total) * 100
+		}
+		fmt.Fprintf(os.Stderr, "\r🔍 Analyzing workflows... [%d/%d] (%.1f%%) - %s",
 			pr.Completed, pr.Total, percentage, workflowName)
 
 		if pr.Completed == pr.Total {
-			fmt.Println() // New line when complete
+			fmt.Fprintln(os.Stderr) // New line when complete
 		}
 	}
 }
@@ -198,7 +206,7 @@ func (cp *ConcurrentProcessor) processSequentially(
 		cp.reporter.Update(workflow.Name)
 
 		if result.Error != nil {
-			fmt.Printf("Warning: error processing %s: %v\n", result.WorkflowName, result.Error)
+			fmt.Fprintf(os.Stderr, "Warning: error processing %s: %v\n", result.WorkflowName, result.Error)
 			continue
 		}
 
@@ -283,7 +291,7 @@ func (cp *ConcurrentProcessor) processConcurrently(
 	// Report any errors that occurred
 	if len(errors) > 0 {
 		for _, err := range errors {
-			fmt.Printf("Warning: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Warning: %v\n", err)
 		}
 	}
 

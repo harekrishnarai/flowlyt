@@ -19,6 +19,7 @@ package ast
 import (
 	"fmt"
 	"go/token"
+	"os"
 
 	"gopkg.in/yaml.v3"
 )
@@ -417,7 +418,7 @@ func (a *ASTAnalyzer) AnalyzeReachability(workflow *WorkflowAST) map[string]bool
 	// Build call graph first with error handling
 	if err := a.callGraph.BuildCallGraph(workflow); err != nil {
 		// Log error and return empty result rather than crashing
-		fmt.Printf("Error building call graph: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Error building call graph: %v\n", err)
 		return make(map[string]bool)
 	}
 
