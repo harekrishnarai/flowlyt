@@ -41,10 +41,10 @@ func (g *Generator) generateSARIFReport() error {
 		if err != nil {
 			return fmt.Errorf("failed to write SARIF report to file: %w", err)
 		}
-		fmt.Printf("SARIF report written to %s\n", g.FilePath)
+		fmt.Fprintf(os.Stderr, "SARIF report written to %s\n", g.FilePath)
 	} else {
-		// Write to stdout
-		err = report.PrettyWrite(os.Stdout)
+		// Write to the report destination (stdout by default)
+		err = report.PrettyWrite(g.out)
 		if err != nil {
 			return fmt.Errorf("failed to write SARIF to stdout: %w", err)
 		}

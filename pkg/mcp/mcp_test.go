@@ -57,6 +57,53 @@ func serve(t *testing.T, input string) []rpcResponse {
 	return responses
 }
 
+// panicOnceWriter panics on its first write and behaves normally afterwards,
+// which lets a test drive the per-request recover path.
+type panicOnceWriter struct {
+	buf      bytes.Buffer
+	panicked bool
+}
+
+func (w *panicOnceWriter) Write(p []byte) (int, error) {
+	if !w.panicked {
+		w.panicked = true
+		panic("boom")
+	}
+	return w.buf.Write(p)
+}
+
+func TestHandleLineRecoversFromPanic(t *testing.T) {
+	out := &panicOnceWriter{}
+	server := NewServer(strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n"), out, "test")
+	if err := server.Serve(); err != nil {
+		t.Fatalf("Serve() error: %v", err)
+	}
+
+	var resp rpcResponse
+	if err := json.Unmarshal(bytes.TrimSpace(out.buf.Bytes()), &resp); err != nil {
+		t.Fatalf("invalid JSON-RPC response %q: %v", out.buf.String(), err)
+	}
+	if resp.Error == nil {
+		t.Fatalf("expected an error response, got %+v", resp)
+	}
+	if resp.Error.Code != -32603 {
+		t.Fatalf("error code = %d, want -32603", resp.Error.Code)
+	}
+}
+
+func TestNullIDIsNotification(t *testing.T) {
+	responses := serve(t,
+		`{"jsonrpc":"2.0","id":null,"method":"ping"}`+"\n"+
+			`{"jsonrpc":"2.0","id":7,"method":"ping"}`)
+
+	if len(responses) != 1 {
+		t.Fatalf("expected 1 response (null id is a notification), got %d: %+v", len(responses), responses)
+	}
+	if string(responses[0].ID) != "7" {
+		t.Fatalf("response id = %s, want 7", responses[0].ID)
+	}
+}
+
 func TestInitializeHandshake(t *testing.T) {
 	input := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}` + "\n" +
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n"

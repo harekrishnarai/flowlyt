@@ -132,9 +132,9 @@ func (c *Client) CloneRepositoryWithBranch(repoURL, tempDir, branch string) (str
 
 	// Clone the repository using git
 	if branch != "" {
-		fmt.Printf("Cloning GitLab repository from %s (branch: %s)...\n", repoURL, branch)
+		fmt.Fprintf(os.Stderr, "Cloning GitLab repository from %s (branch: %s)...\n", repoURL, branch)
 	} else {
-		fmt.Printf("Cloning GitLab repository from %s...\n", repoURL)
+		fmt.Fprintf(os.Stderr, "Cloning GitLab repository from %s...\n", repoURL)
 	}
 
 	// Check if git is available

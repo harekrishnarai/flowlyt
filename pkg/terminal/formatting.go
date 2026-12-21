@@ -90,15 +90,15 @@ func (tbl *Table) AddRow(cells ...string) *Table {
 func (tbl *Table) calculateWidths() {
 	// Initialize with header widths
 	for i, header := range tbl.headers {
-		tbl.widths[i] = len(header)
+		tbl.widths[i] = DisplayWidth(header)
 	}
 
 	// Check all rows
 	for _, row := range tbl.rows {
 		for i, cell := range row {
 			if i < len(tbl.widths) {
-				if len(cell) > tbl.widths[i] {
-					tbl.widths[i] = len(cell)
+				if w := DisplayWidth(cell); w > tbl.widths[i] {
+					tbl.widths[i] = w
 				}
 			}
 		}
@@ -172,15 +172,11 @@ func (tbl *Table) renderRow(cells []string, cellStyle, borderStyle Style, isHead
 
 	for i, cell := range cells {
 		width := tbl.widths[i]
-		padding := width - len(cell)
+		padding := width - DisplayWidth(cell)
 
 		if padding < 0 {
-			// Truncate
-			if width > 3 {
-				cell = cell[:width-3] + "..."
-			} else {
-				cell = cell[:width]
-			}
+			// Truncate on rune boundaries, never inside a multi-byte rune.
+			cell = TruncateDisplay(cell, width, "...")
 			padding = 0
 		}
 
@@ -205,7 +201,9 @@ func (tbl *Table) renderRow(cells []string, cellStyle, borderStyle Style, isHead
 			} else {
 				tbl.terminal.Print(cell)
 			}
-			tbl.terminal.Print(strings.Repeat(" ", padding-1))
+			if padding > 0 {
+				tbl.terminal.Print(strings.Repeat(" ", padding-1))
+			}
 			if tbl.style.ShowBorder {
 				tbl.terminal.PrintStyled(BoxVertical, borderStyle)
 			}
@@ -364,8 +362,8 @@ func (t *Terminal) Banner(title string, width int) {
 		}
 	}
 
-	if width < len(title)+4 {
-		width = len(title) + 4
+	if titleWidth := DisplayWidth(title); width < titleWidth+4 {
+		width = titleWidth + 4
 	}
 
 	style := NewStyle().WithForeground(ColorCyan).WithBold()
@@ -373,9 +371,9 @@ func (t *Terminal) Banner(title string, width int) {
 
 	t.PrintlnStyled("╔"+border+"╗", style)
 
-	padding := (width - 2 - len(title)) / 2
+	padding := (width - 2 - DisplayWidth(title)) / 2
 	leftPad := strings.Repeat(" ", padding)
-	rightPad := strings.Repeat(" ", width-2-len(title)-padding)
+	rightPad := strings.Repeat(" ", width-2-DisplayWidth(title)-padding)
 
 	t.PrintStyled("║", style)
 	t.Print(leftPad)
@@ -393,7 +391,7 @@ func (t *Terminal) Section(title string) {
 	t.PrintStyled("► ", style)
 	t.PrintlnStyled(strings.ToUpper(title), style)
 
-	underline := strings.Repeat("━", len(title)+2)
+	underline := strings.Repeat("━", DisplayWidth(title)+2)
 	underlineStyle := NewStyle().WithForeground(ColorBrightBlack)
 	t.PrintlnStyled(underline, underlineStyle)
 }

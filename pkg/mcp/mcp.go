@@ -21,10 +21,12 @@ package mcp
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
+	"syscall"
 
 	"github.com/harekrishnarai/flowlyt/v2/pkg/constants"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/gitlab"
@@ -50,9 +52,10 @@ var supportedProtocolVersions = map[string]bool{
 // Server speaks MCP over a pair of streams. It is safe to embed in a CLI
 // command: all diagnostics go to stderr, never to the protocol stream.
 type Server struct {
-	in      io.Reader
-	out     io.Writer
-	version string
+	in       io.Reader
+	out      io.Writer
+	version  string
+	writeErr error
 }
 
 // NewServer creates an MCP server reading requests from in and writing
@@ -72,9 +75,30 @@ func (s *Server) Serve() error {
 			continue
 		}
 		s.handleLine([]byte(line))
+		if s.writeErr != nil {
+			// The client closed the stream; there is nobody left to answer.
+			return s.writeErr
+		}
 	}
 
-	return scanner.Err()
+	err := scanner.Err()
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, bufio.ErrTooLong) {
+		// The line cannot be parsed, but the client still deserves a
+		// JSON-RPC error rather than a silent disconnect.
+		s.write(response{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("null"),
+			Error:   &rpcError{Code: -32600, Message: "Invalid Request: message too large"},
+		})
+		return nil
+	}
+	if errors.Is(err, syscall.EPIPE) {
+		return nil
+	}
+	return err
 }
 
 type request struct {
@@ -107,7 +131,19 @@ func (s *Server) handleLine(line []byte) {
 		return
 	}
 
-	isNotification := req.ID == nil
+	// One malformed request must not take the whole server down with it.
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(os.Stderr, "flowlyt mcp: panic handling %q: %v\n", req.Method, r)
+			if !req.isNotification() {
+				s.write(response{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Error:   &rpcError{Code: -32603, Message: "Internal error"},
+				})
+			}
+		}
+	}()
 
 	switch req.Method {
 	case "initialize":
@@ -126,22 +162,28 @@ func (s *Server) handleLine(line []byte) {
 		}
 		s.respond(req, result)
 	default:
-		if !isNotification {
+		if !req.isNotification() {
 			s.respondError(req, &rpcError{Code: -32601, Message: "Method not found: " + req.Method})
 		}
 	}
 }
 
+// isNotification reports whether the message has no request id. A JSON null id
+// is a notification too: only an actual id expects a response.
+func (r request) isNotification() bool {
+	return r.ID == nil || string(r.ID) == "null"
+}
+
 // respond writes a result for requests. Notifications are silently dropped.
 func (s *Server) respond(req request, result interface{}) {
-	if req.ID == nil {
+	if req.isNotification() {
 		return
 	}
 	s.write(response{JSONRPC: "2.0", ID: req.ID, Result: result})
 }
 
 func (s *Server) respondError(req request, rpcErr *rpcError) {
-	if req.ID == nil {
+	if req.isNotification() {
 		return
 	}
 	s.write(response{JSONRPC: "2.0", ID: req.ID, Error: rpcErr})
@@ -154,6 +196,11 @@ func (s *Server) write(resp response) {
 		return
 	}
 	if _, err := s.out.Write(append(data, '\n')); err != nil {
+		if errors.Is(err, syscall.EPIPE) {
+			// The client went away; stop serving without a noisy error.
+			s.writeErr = err
+			return
+		}
 		fmt.Fprintf(os.Stderr, "flowlyt mcp: failed to write response: %v\n", err)
 	}
 }

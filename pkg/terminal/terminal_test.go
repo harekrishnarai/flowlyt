@@ -19,6 +19,7 @@ package terminal
 import (
 	"bytes"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestTerminalDetection(t *testing.T) {
@@ -72,6 +73,49 @@ func TestProgressBar(t *testing.T) {
 	pb.Finish()
 
 	// Just ensure no panic occurs
+}
+
+func TestProgressBarZeroTotal(t *testing.T) {
+	buf := &bytes.Buffer{}
+	term := New(buf, buf)
+	term.isTTY = true
+
+	pb := term.NewProgressBar(0)
+	pb.Add(1)
+	pb.Set(5)
+	pb.Finish()
+
+	if !utf8.ValidString(buf.String()) {
+		t.Fatalf("progress bar emitted invalid UTF-8: %q", buf.String())
+	}
+}
+
+func TestProgressBarMultibyteFill(t *testing.T) {
+	buf := &bytes.Buffer{}
+	term := New(buf, buf)
+	term.isTTY = true
+
+	pb := term.NewProgressBar(10)
+	pb.Add(5)
+
+	if !utf8.ValidString(buf.String()) {
+		t.Fatalf("progress bar split a multi-byte fill rune: %q", buf.String())
+	}
+}
+
+func TestTruncateIsRuneSafe(t *testing.T) {
+	term := New(&bytes.Buffer{}, &bytes.Buffer{})
+	input := "秘密のテキストです"
+
+	for _, width := range []int{2, 4, 7} {
+		got := term.Truncate(input, width)
+		if !utf8.ValidString(got) {
+			t.Fatalf("Truncate(%d) produced invalid UTF-8: %q", width, got)
+		}
+		if w := DisplayWidth(got); w > width {
+			t.Fatalf("Truncate(%d) width = %d: %q", width, w, got)
+		}
+	}
 }
 
 func TestSpinner(t *testing.T) {
