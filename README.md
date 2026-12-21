@@ -1,4 +1,9 @@
-# Flowlyt
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.png">
+    <img src="docs/assets/logo-light.png" alt="Flowlyt" width="244">
+  </picture>
+</h1>
 
 [![Release](https://img.shields.io/github/v/release/harekrishnarai/flowlyt?sort=semver&display_name=release)](https://github.com/harekrishnarai/flowlyt/releases/latest)
 [![Security Scan](https://github.com/harekrishnarai/flowlyt/actions/workflows/security-scan.yml/badge.svg?branch=main)](https://github.com/harekrishnarai/flowlyt/actions/workflows/security-scan.yml)
@@ -31,8 +36,24 @@ Or build from source:
 ```bash
 git clone https://github.com/harekrishnarai/flowlyt.git
 cd flowlyt
-go build -o flowlyt cmd/flowlyt/main.go
+go build -o flowlyt ./cmd/flowlyt
 ```
+
+## Agent skill
+
+Install the [Flowlyt skill](skills/flowlyt/SKILL.md) in the project you want to review:
+
+```bash
+npx skills add harekrishnarai/flowlyt --skill flowlyt
+```
+
+Choose Codex, OpenCode or Claude Code in the installer. The skill teaches the agent how to run Flowlyt, triage findings without printing secrets and verify fixes. It does **not** install the scanner or start an MCP server.
+
+Try: “Use Flowlyt to review this checkout. Show the affected files and lines, explain the trust boundary, and ask before editing.”
+
+[Agent setup](https://docs.flowlyt.dev/agents/skill) · [MCP tools](https://docs.flowlyt.dev/agents/mcp) · [Automation](https://docs.flowlyt.dev/agents/automation)
+
+> **Release compatibility:** v2.2.0 supports local workflow scans and JSON reports. Build from `main` for the agent configuration scanner, MCP, stdin, JSONL, baselines and `--fail-on`. Check `flowlyt scan --help` for the capabilities of your installed binary.
 
 ## Usage
 <img width="2081" height="1210" alt="flowlyt-demo" src="https://github.com/user-attachments/assets/0c1469db-67b0-425c-a142-c7a05f9715f2" />
@@ -188,6 +209,8 @@ flowlyt scan --repo ./my-repo --ai perplexity
 | Perplexity | `AI_API_KEY` | perplexity.ai/settings/api |
 
 ## Documentation
+
+[Browse the documentation](https://docs.flowlyt.dev) · [Documentation index for agents](https://docs.flowlyt.dev/llms.txt)
 
 | Topic | Path |
 |-------|------|
