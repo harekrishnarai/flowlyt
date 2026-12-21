@@ -24,7 +24,7 @@ Presented at AppSec Village DEF CON 33 and Black Hat Europe 2025.
 
 See the [installation guide](https://docs.flowlyt.dev/getting-started/installation) for release binaries, checksum verification, containers and platform requirements. The [quickstart](https://docs.flowlyt.dev/getting-started/quickstart) walks through your first scan and how to verify a fix.
 
-> **Release compatibility:** v2.2.0 supports workflow scans and JSON reports. [Build from source](https://docs.flowlyt.dev/getting-started/installation#build-from-source) for agent configuration scanning, MCP, stdin, JSONL, baselines and `--fail-on`. Check `flowlyt scan --help` for available options.
+> **Upgrading from v2.2.0?** Install [v2.3.0](https://github.com/harekrishnarai/flowlyt/releases/tag/v2.3.0) for agent configuration scanning, MCP, stdin, JSONL, baselines and `--fail-on`. Run `flowlyt --version` to check the binary on your `PATH`.
 
 ### Homebrew (macOS / Linux)
 
@@ -36,7 +36,7 @@ brew install harekrishnarai/flowlyt/flowlyt
 ### Go
 
 ```bash
-go install github.com/harekrishnarai/flowlyt/v2/cmd/flowlyt@latest
+go install github.com/harekrishnarai/flowlyt/v2/cmd/flowlyt@v2.3.0
 ```
 
 Or build from source:
