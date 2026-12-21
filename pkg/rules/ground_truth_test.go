@@ -126,6 +126,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           path: .
+          include-hidden-files: true
           retention-days: 1
 `,
 			minSev:   rules.High,

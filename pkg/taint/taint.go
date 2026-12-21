@@ -18,10 +18,10 @@ limitations under the License.
 // GitHub Actions workflows.
 //
 // Each job is walked once, in step order, with a segment store of l-values
-// (env.NAME, steps.ID.outputs.NAME, matrix.NAME, inputs.NAME) and their labels
+// (env.NAME, steps.ID.outputs.NAME, needs.JOB.outputs.NAME, matrix.NAME) and their labels
 // (CONTEXT, ENV, STEP_OUT, SAFE). Untrusted expression contexts are sources;
-// ${{ ... }} expressions embedded in a step's run, env and with values are
-// sinks. A sink is reported only when its expression carries a tainted label
+// shell interpolation, code evaluation, runner file writes and action inputs
+// are sinks. A sink is reported only when its expression carries a tainted label
 // and no SAFE label, and it is reported at the expression's own line and
 // column rather than at the start of the script block.
 //
@@ -39,6 +39,7 @@ package taint
 import (
 	"strings"
 
+	"github.com/harekrishnarai/flowlyt/v2/pkg/analysis/jobgraph"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/rules"
 )
 
@@ -95,19 +96,19 @@ var ruleMetaByID = map[string]ruleMeta{
 		name:        "Tainted Context in run Script",
 		description: "An untrusted expression context is interpolated directly into a shell command, allowing command injection",
 		severity:    rules.High,
-		remediation: "Pass the value through an environment variable and reference it as \"$VAR\" in the script, or constrain it with an if: equality guard / sanitize it with toJSON()",
+		remediation: "Pass the value through an environment variable and reference it as \"$VAR\" in the script. JSON encoding is not shell escaping.",
 	},
 	RuleContextToEnv: {
-		name:        "Tainted Context in env Value",
-		description: "An untrusted expression context is assigned to a step environment variable, which can be injected into later shell commands",
+		name:        "Unsafe Use of Tainted Environment Data",
+		description: "An untrusted environment value reaches code loading, shell evaluation or a runner command file",
 		severity:    rules.Medium,
-		remediation: "Reference the untrusted value through the shell environment (\"$VAR\") instead of interpolating it, and validate or sanitize it before use",
+		remediation: "Treat environment values as data, not code. Validate values before writing to runner command files.",
 	},
 	RuleContextToWith: {
 		name:        "Tainted Context in with Input",
 		description: "An untrusted expression context is passed as an action input, which can be interpreted as code or arguments by the action",
 		severity:    rules.Medium,
-		remediation: "Sanitize the value (toJSON(), hashFiles()) or pass it through an environment variable that the action reads itself",
+		remediation: "Validate the input against the action's expected format. Do not interpolate untrusted data into executable scripts.",
 	},
 }
 
@@ -117,6 +118,7 @@ var ruleMetaByID = map[string]ruleMeta{
 // and normalizing avoids treating env.FOO and env.foo as different segments.
 type store struct {
 	segments map[string]Label
+	needs    jobgraph.Outputs[Label]
 }
 
 func newStore() *store { return &store{segments: make(map[string]Label)} }
@@ -131,22 +133,17 @@ func (s *store) set(key string, label Label) {
 }
 
 func (s *store) get(key string) Label {
-	key = strings.ToLower(key)
-	if label, ok := s.segments[key]; ok {
-		return label
-	}
-	// Step outputs are recorded per step, not per output name, because the
-	// output names a step writes are only known at runtime.
-	if idx := strings.LastIndex(key, ".outputs."); idx > 0 {
-		return s.segments[key[:idx]+".outputs.*"]
-	}
-	return 0
+	return s.segments[strings.ToLower(key)]
 }
 
 // resolve maps a dotted expression reference to its label.
 func (s *store) resolve(ref string) Label {
-	ref = strings.ToLower(ref)
 	switch {
+	case jobgraph.SafeReference(ref):
+		return Safe
+	case strings.HasPrefix(ref, "needs."):
+		label, _ := s.needs.Lookup(ref)
+		return label
 	case ref == "github.event", strings.HasPrefix(ref, "github.event."), ref == "github.head_ref":
 		return Context
 	case strings.HasPrefix(ref, "inputs."):
@@ -156,50 +153,62 @@ func (s *store) resolve(ref string) Label {
 	}
 }
 
-// Dedupe drops taint findings already covered by an INJECTION_VULNERABILITY
-// finding, so the same expression is not reported twice.
+// Dedupe drops sinks already reported by INJECTION_VULNERABILITY or
+// CROSS_JOB_TAINT. A cross-job finding covers one reference, not a whole line.
 //
-// The injection rule reports a whole script block, so a finding counts as
-// covering a taint finding when it is for the same file and either the same
-// line or contains the taint expression verbatim in its evidence.
+// Index whole-script findings by step as well as line. The same expression
+// in a different job or step is a separate sink, not a duplicate.
 func Dedupe(findings, existing []rules.Finding) []rules.Finding {
-	if len(findings) == 0 {
-		return nil
+	if len(findings) == 0 || len(existing) == 0 {
+		return findings
 	}
-
 	type location struct {
 		file string
 		line int
 	}
-	byLine := make(map[location]struct{}, len(existing))
-	var injectionEvidence []rules.Finding
+	type sink struct{ file, job, step, expr string }
+	lines := make(map[location]bool)
+	blocks := make(map[sink]bool)
+	cross := make(map[sink]bool)
 	for _, f := range existing {
+		if f.RuleID == "CROSS_JOB_TAINT" {
+			// Rule evidence starts with the raw reference in backticks. Its
+			// line may point to an earlier mention (e.g. a job-level env).
+			ref, rest, ok := strings.Cut(strings.TrimPrefix(f.Evidence, "`"), "` (from ")
+			if ok && !strings.Contains(rest, "reaches the condition of job") {
+				cross[sink{f.FilePath, f.JobName, f.StepName, ref}] = true
+			}
+			continue
+		}
 		if f.RuleID != "INJECTION_VULNERABILITY" {
 			continue
 		}
-		byLine[location{file: f.FilePath, line: f.LineNumber}] = struct{}{}
-		if f.Evidence != "" {
-			injectionEvidence = append(injectionEvidence, f)
+		if f.LineNumber > 0 {
+			lines[location{f.FilePath, f.LineNumber}] = true
 		}
-	}
-	if len(byLine) == 0 && len(injectionEvidence) == 0 {
-		return findings
-	}
-
-	out := make([]rules.Finding, 0, len(findings))
-	for _, f := range findings {
-		if _, ok := byLine[location{file: f.FilePath, line: f.LineNumber}]; ok {
-			continue
-		}
-		covered := false
-		for _, inj := range injectionEvidence {
-			if inj.FilePath == f.FilePath && f.Evidence != "" && strings.Contains(inj.Evidence, f.Evidence) {
-				covered = true
-				break
+		if f.JobName != "" && f.StepName != "" {
+			for _, span := range jobgraph.ExpressionSpans(f.Evidence) {
+				blocks[sink{f.FilePath, f.JobName, f.StepName, f.Evidence[span[0]:span[1]]}] = true
 			}
 		}
-		if covered {
+	}
+	if len(lines) == 0 && len(blocks) == 0 && len(cross) == 0 {
+		return findings
+	}
+	out := make([]rules.Finding, 0, len(findings))
+next:
+	for _, f := range findings {
+		key := sink{f.FilePath, f.JobName, f.StepName, f.Evidence}
+		if lines[location{f.FilePath, f.LineNumber}] || blocks[key] {
 			continue
+		}
+		if len(cross) != 0 && (f.RuleID == RuleContextToRun || f.RuleID == RuleContextToWith) {
+			for raw := range jobgraph.References(f.Evidence) {
+				key.expr = raw
+				if cross[key] {
+					continue next
+				}
+			}
 		}
 		out = append(out, f)
 	}

@@ -350,6 +350,14 @@ func TestLineMapper_FuzzyMatch(t *testing.T) {
 	}
 }
 
+func TestSingleQuotedScalarWithApostrophes(t *testing.T) {
+	mapper := NewLineMapperFromString("if: 'contains(github.actor, ''other'')'\nif: 'contains(github.actor, ''admin'')'")
+	match := mapper.FindLineNumber(FindPattern{Key: "if", Value: "contains(github.actor, 'admin')"})
+	if match == nil || match.LineNumber != 2 || match.MatchedText != "if: 'contains(github.actor, ''admin'')'" {
+		t.Fatalf("expected exact YAML match on line 2, got %+v", match)
+	}
+}
+
 func TestSimpleFindLineNumber_BackwardCompatibility(t *testing.T) {
 	content := `name: Test Workflow
 on: push

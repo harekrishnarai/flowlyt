@@ -1,0 +1,8 @@
+name: JSON interpolation
+on: pull_request
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: JSON placed in shell source
+        run: echo "${{ toJSON(github.event.pull_request.title) }}"

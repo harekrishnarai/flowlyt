@@ -21,7 +21,6 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/harekrishnarai/flowlyt/v2/pkg/linenum"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 )
 
@@ -31,6 +30,12 @@ func CheckContainerSecurity(workflow parser.WorkflowFile) []Finding {
 	findings := make([]Finding, 0, 2)
 	findings = append(findings, checkUnpinnedContainerImage(workflow)...)
 	findings = append(findings, checkHardcodedContainerCredentials(workflow)...)
+	if len(findings) > 0 {
+		locations := newLocationIndex(workflow.Content)
+		for i := range findings {
+			locations.enrich(&findings[i])
+		}
+	}
 	return findings
 }
 
@@ -38,10 +43,12 @@ func CheckContainerSecurity(workflow parser.WorkflowFile) []Finding {
 // block, both of which share the same schema.
 type containerSpec struct {
 	jobName string
+	path    string
 	// origin describes the source of the spec for reporting, e.g.
 	// "Job container" or "Service `postgres`".
 	origin      string
 	image       string
+	scalar      bool
 	credentials map[string]interface{}
 }
 
@@ -74,6 +81,7 @@ func parseContainerSpec(value interface{}, jobName, origin string) (containerSpe
 	switch v := value.(type) {
 	case string:
 		spec.image = strings.TrimSpace(v)
+		spec.scalar = true
 	default:
 		m, ok := normalizeMap(value)
 		if !ok {
@@ -102,6 +110,7 @@ func collectContainerSpecs(workflow parser.WorkflowFile) []containerSpec {
 	for jobName, job := range workflow.Workflow.Jobs {
 		if job.Container != nil {
 			if spec, ok := parseContainerSpec(job.Container, jobName, "Job container"); ok {
+				spec.path = "jobs." + jobName + ".container"
 				specs = append(specs, spec)
 			}
 		}
@@ -109,6 +118,7 @@ func collectContainerSpecs(workflow parser.WorkflowFile) []containerSpec {
 		for serviceName, serviceValue := range job.Services {
 			origin := fmt.Sprintf("Service `%s`", serviceName)
 			if spec, ok := parseContainerSpec(serviceValue, jobName, origin); ok {
+				spec.path = "jobs." + jobName + ".services." + serviceName
 				specs = append(specs, spec)
 			}
 		}
@@ -153,16 +163,7 @@ func imageTag(image string) string {
 func checkUnpinnedContainerImage(workflow parser.WorkflowFile) []Finding {
 	var findings []Finding
 
-	lineMapper := linenum.NewLineMapper(workflow.Content)
-	seen := make(map[string]bool)
-
-	addFinding := func(jobName, stepName, origin, image string, lineNumber int) {
-		dedupKey := fmt.Sprintf("%s|%s|%d", origin, image, lineNumber)
-		if seen[dedupKey] {
-			return
-		}
-		seen[dedupKey] = true
-
+	addFinding := func(jobName, stepName, origin, image, path string, lineNumber int) {
 		tag := imageTag(image)
 
 		// An untagged or `latest` image floats to whatever the registry
@@ -189,6 +190,7 @@ func checkUnpinnedContainerImage(workflow parser.WorkflowFile) []Finding {
 			StepName:    stepName,
 			Evidence:    fmt.Sprintf("%s image `%s` %s", origin, image, detail),
 			Remediation: fmt.Sprintf("Pin the image by digest, e.g. `%s@sha256:<digest>`. Resolve the digest with `docker buildx imagetools inspect %s`", stripTag(image), image),
+			YAMLPath:    path,
 			LineNumber:  lineNumber,
 		})
 	}
@@ -205,15 +207,11 @@ func checkUnpinnedContainerImage(workflow parser.WorkflowFile) []Finding {
 			continue
 		}
 
-		lineNumber := 0
-		if result := lineMapper.FindLineNumber(linenum.FindPattern{
-			Key:   "image",
-			Value: spec.image,
-		}); result != nil {
-			lineNumber = result.LineNumber
+		path := spec.path + ".image"
+		if spec.scalar {
+			path = spec.path
 		}
-
-		addFinding(spec.jobName, "", spec.origin, spec.image, lineNumber)
+		addFinding(spec.jobName, "", spec.origin, spec.image, path, 0)
 	}
 
 	// Step-level Docker action references (uses: docker://image:tag).
@@ -236,15 +234,7 @@ func checkUnpinnedContainerImage(workflow parser.WorkflowFile) []Finding {
 				stepName = fmt.Sprintf("Step %d", stepIdx+1)
 			}
 
-			lineNumber := 0
-			if result := lineMapper.FindLineNumber(linenum.FindPattern{
-				Key:   "uses",
-				Value: step.Uses,
-			}); result != nil {
-				lineNumber = result.LineNumber
-			}
-
-			addFinding(jobName, stepName, "Step Docker action", image, lineNumber)
+			addFinding(jobName, stepName, "Step Docker action", image, fmt.Sprintf("jobs.%s.steps[%d].uses", jobName, stepIdx), step.UsesLine)
 		}
 	}
 
@@ -264,7 +254,7 @@ func stripTag(image string) string {
 
 // credentialSecretPattern matches values that resolve a secret at runtime rather
 // than embedding it, e.g. ${{ secrets.REGISTRY_TOKEN }}.
-var credentialSecretPattern = regexp.MustCompile(`\$\{\{\s*(secrets|env|vars|inputs)\.`)
+var credentialSecretPattern = regexp.MustCompile(`(?i)\$\{\{\s*(?:secrets|env|vars|inputs)(?:\.|\[)`)
 
 // checkHardcodedContainerCredentials detects registry credentials embedded
 // directly in a job's container or service definition.
@@ -276,9 +266,6 @@ var credentialSecretPattern = regexp.MustCompile(`\$\{\{\s*(secrets|env|vars|inp
 // that later run inside CI.
 func checkHardcodedContainerCredentials(workflow parser.WorkflowFile) []Finding {
 	var findings []Finding
-
-	lineMapper := linenum.NewLineMapper(workflow.Content)
-	seen := make(map[string]bool)
 
 	// Only the password field is treated as sensitive; a registry username is
 	// not a secret on its own.
@@ -294,29 +281,15 @@ func checkHardcodedContainerCredentials(workflow parser.WorkflowFile) []Finding 
 			continue
 		}
 
-		value, ok := raw.(string)
-		if !ok || strings.TrimSpace(value) == "" {
+		switch raw.(type) {
+		case string, int, uint64, float64, bool:
+		default:
 			continue
 		}
-
-		// Values sourced from secrets/env/vars/inputs are the correct pattern.
-		if credentialSecretPattern.MatchString(value) {
+		value := strings.TrimSpace(fmt.Sprint(raw))
+		if value == "" || credentialSecretPattern.MatchString(value) || len(namedSecrets(value)) != 0 {
 			continue
 		}
-
-		lineNumber := 0
-		if result := lineMapper.FindLineNumber(linenum.FindPattern{
-			Key:   credentialField,
-			Value: value,
-		}); result != nil {
-			lineNumber = result.LineNumber
-		}
-
-		dedupKey := fmt.Sprintf("%s|%s|%d", spec.jobName, spec.origin, lineNumber)
-		if seen[dedupKey] {
-			continue
-		}
-		seen[dedupKey] = true
 
 		findings = append(findings, Finding{
 			RuleID:      "HARDCODED_CONTAINER_CREDENTIALS",
@@ -328,7 +301,7 @@ func checkHardcodedContainerCredentials(workflow parser.WorkflowFile) []Finding 
 			JobName:     spec.jobName,
 			Evidence:    fmt.Sprintf("%s declares a literal `credentials.password` value: %s", spec.origin, redactCredential(value)),
 			Remediation: "Store the registry password as a repository or organization secret and reference it, e.g. `password: ${{ secrets.REGISTRY_PASSWORD }}`. Rotate the exposed credential, since it remains in git history.",
-			LineNumber:  lineNumber,
+			YAMLPath:    spec.path + ".credentials.password",
 		})
 	}
 

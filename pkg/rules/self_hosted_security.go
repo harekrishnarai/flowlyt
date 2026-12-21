@@ -523,17 +523,7 @@ func hasWriteAllPermissions(workflow parser.WorkflowFile) bool {
 }
 
 func usesSelfHostedRunner(job parser.Job) bool {
-	if job.RunsOn == nil {
-		return false
-	}
-
-	runners := parseRunsOnForSecurity(job.RunsOn)
-	for _, runner := range runners {
-		if strings.Contains(runner, "self-hosted") {
-			return true
-		}
-	}
-	return false
+	return classifyRunner(job.RunsOn, job.Strategy["matrix"]) == runnerSelfHosted
 }
 
 func hasEnvironmentAccess(workflow parser.WorkflowFile) bool {

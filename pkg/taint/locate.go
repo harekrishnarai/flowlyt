@@ -22,6 +22,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/harekrishnarai/flowlyt/v2/pkg/analysis/jobgraph"
 )
 
 // sourceExpr is one ${{ ... }} expression located in the raw workflow.
@@ -87,7 +89,7 @@ func (l *locator) collect(node *yaml.Node, path string) {
 			l.collect(child, fmt.Sprintf("%s[%d]", path, i))
 		}
 	default:
-		if node.Kind == yaml.ScalarNode && strings.Contains(node.Value, "${{") {
+		if node.Kind == yaml.ScalarNode && (strings.HasSuffix(path, ".run") || strings.Contains(node.Value, "${{")) {
 			l.nodes[path] = node
 		}
 	}
@@ -124,7 +126,7 @@ func (l *locator) expressions(path string) []sourceExpr {
 	if node == nil {
 		return nil
 	}
-	spans := expressionRe.FindAllStringIndex(node.Value, -1)
+	spans := jobgraph.ExpressionSpans(node.Value)
 	if len(spans) == 0 {
 		return nil
 	}
@@ -180,6 +182,25 @@ func (l *locator) expressions(path string) []sourceExpr {
 	}
 	l.expressionAt[path] = result
 	return result
+}
+
+// A shell statement may be repeated across jobs. Resolve its position
+// relative to this step's script, not the first matching command in the file.
+func (l *locator) statement(path, text string, row int) sourceExpr {
+	if l != nil {
+		if node := l.nodes[path]; node != nil {
+			line := node.Line + row - 1
+			if node.Style&(yaml.LiteralStyle|yaml.FoldedStyle) != 0 {
+				line++
+			}
+			if line > 0 && line <= len(l.lines) {
+				if col := strings.Index(l.lines[line-1], text); col >= 0 {
+					return sourceExpr{Text: text, Line: line, Column: col + 1, EndColumn: col + len(text)}
+				}
+			}
+		}
+	}
+	return l.findText(text)
 }
 
 // findText locates text in the raw source, used when the YAML path is unknown.

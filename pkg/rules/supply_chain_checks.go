@@ -26,59 +26,22 @@ import (
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 )
 
+var pinnedAction = regexp.MustCompile(`(?i)@[a-f0-9]{40}$`)
+
 // checkUnpinnedAction checks for GitHub Actions without pinned versions
 func checkUnpinnedAction(workflow parser.WorkflowFile) []Finding {
 	var findings []Finding
 
-	content := string(workflow.Content)
-	lines := strings.Split(content, "\n")
-
+	mapper := linenum.NewLineMapper(workflow.Content)
 	for jobName, job := range workflow.Workflow.Jobs {
 		for _, step := range job.Steps {
-			if step.Uses == "" {
+			// Local code has no separate ref. Docker digests have their own rule.
+			if step.Uses == "" || strings.HasPrefix(step.Uses, "./") || strings.HasPrefix(step.Uses, "../") || strings.HasPrefix(step.Uses, "docker://") {
 				continue
 			}
 
-			// Skip if it's a local action (starts with ./ or ../)
-			if strings.HasPrefix(step.Uses, "./") || strings.HasPrefix(step.Uses, "../") {
-				continue
-			}
-
-			// Extract action owner to check if it's an internal action
-			actionParts := strings.Split(step.Uses, "@")
-			actionName := actionParts[0]
-			actionOwner := ""
-			if strings.Contains(actionName, "/") {
-				parts := strings.Split(actionName, "/")
-				if len(parts) >= 2 {
-					actionOwner = parts[0]
-				}
-			}
-
-			// Skip internal organization actions - they're trusted and don't need SHA pinning
-			if workflow.RepositoryOwner != "" && actionOwner != "" && actionOwner == workflow.RepositoryOwner {
-				continue
-			}
-
-			// Allow trusted semantic version pins for well-known publishers
-			if isTrustedSemverReference(step.Uses) {
-				continue
-			}
-
-			// Check if the action is pinned with a commit SHA (40 hex characters)
-			shaPattern := regexp.MustCompile(`@[a-f0-9]{40}$`)
-			if !shaPattern.MatchString(step.Uses) {
-				// Find the line number by searching for the uses statement
-				lineNumber := 1
-				searchPattern := "uses: " + step.Uses
-
-				for i, line := range lines {
-					if strings.Contains(line, searchPattern) {
-						lineNumber = i + 1
-						break
-					}
-				}
-
+			// A tag can move even when the publisher is trusted.
+			if !pinnedAction.MatchString(step.Uses) {
 				// Determine the type of reference being used
 				evidenceType := "unpinned reference"
 				if strings.Contains(step.Uses, "@v") {
@@ -97,7 +60,7 @@ func checkUnpinnedAction(workflow parser.WorkflowFile) []Finding {
 					JobName:     jobName,
 					StepName:    step.Name,
 					Evidence:    fmt.Sprintf("uses: %s (%s)", step.Uses, evidenceType),
-					LineNumber:  lineNumber,
+					LineNumber:  stepLine(mapper, step),
 					Remediation: "Pin the action to a full 40-character commit SHA instead of a version tag or branch reference. Example: uses: actions/checkout@a12a3943b4bdde767164f792f33f40b04645d846",
 				})
 			}
@@ -703,82 +666,51 @@ func checkUseTrustedPublishing(workflow parser.WorkflowFile) []Finding {
 	return findings
 }
 
-// checkArtipackedVulnerability detects vulnerabilities in artifact processes
-// jobUploadsGitDir reports whether a job uploads an artifact whose path can
-// include the repository root (and therefore the .git directory, where
-// actions/checkout persists its access token). Narrow, specific paths such as
-// "dist/" or "coverage.out" do not include .git and are not considered risky.
-func jobUploadsGitDir(job parser.Job) bool {
-	for _, step := range job.Steps {
-		if step.Uses == "" || !strings.Contains(step.Uses, "upload-artifact") {
+// Record the last possible upload and the last one that could include Git
+// metadata. An upload before checkout cannot capture its credentials.
+func checkoutUploads(job parser.Job) (last, git int) {
+	last, git = -1, -1
+	for i, step := range job.Steps {
+		action, ref, _ := strings.Cut(strings.ToLower(step.Uses), "@")
+		if action != "actions/upload-artifact" && action != "actions/cache" && action != "actions/cache/save" {
 			continue
 		}
-		if step.With == nil {
+		if isLiteralFalse(step.If) {
 			continue
 		}
-		p, ok := step.With["path"]
-		if !ok {
-			continue
-		}
-		path := strings.TrimSpace(fmt.Sprintf("%v", p))
-		switch path {
-		case ".", "./", "", "**", "**/*", "${{ github.workspace }}":
-			return true
-		}
-		if strings.Contains(path, "github.workspace") {
-			return true
-		}
-	}
-	return false
-}
-
-// jobUploadsArtifactOrWorkspaceCache reports whether a job uploads an artifact
-// or saves a cache that can contain the checkout workspace. Persisted checkout
-// credentials live in .git, so a cache scoped to a package directory (e.g.
-// ~/.npm) is not an exposure.
-func jobUploadsArtifactOrWorkspaceCache(job parser.Job) bool {
-	for _, step := range job.Steps {
-		if step.Uses == "" {
-			continue
-		}
-		if strings.Contains(step.Uses, "upload-artifact") {
-			return true
-		}
-		if strings.Contains(step.Uses, "actions/cache") && !strings.Contains(step.Uses, "/restore") {
-			if step.With == nil {
-				return true
+		if action == "actions/upload-artifact" {
+			last = i
+			// upload-artifact v4.4+ excludes hidden files by default.
+			major, minor := parseSemanticVersion(ref)
+			if major > 4 || major == 4 && (minor >= 4 || ref == "v4") {
+				if hidden := literalInput(step.With["include-hidden-files"]); hidden == "" || hidden == "false" {
+					continue
+				}
 			}
-			p, ok := step.With["path"]
-			if !ok {
-				return true
+		}
+		paths, _ := step.With["path"].(string)
+		for path := range strings.SplitSeq(paths, "\n") {
+			path = strings.TrimSpace(path)
+			if path == "" {
+				continue
 			}
-			path := strings.TrimSpace(fmt.Sprintf("%v", p))
+			path = strings.TrimPrefix(path, "${{ github.workspace }}/")
+			path = strings.TrimPrefix(path, "./")
 			switch path {
-			case ".", "./", "", "**", "**/*":
-				return true
-			}
-			if strings.Contains(path, "github.workspace") {
-				return true
+			case ".", "", "**", "**/*", "${{ github.workspace }}", ".git", ".git/", ".git/config", ".git/**", ".git/**/*":
+				last, git = i, i
 			}
 		}
 	}
-	return false
+	return last, git
 }
 
 func checkArtipackedVulnerability(workflow parser.WorkflowFile) []Finding {
 	var findings []Finding
 	lineMapper := linenum.NewLineMapper(workflow.Content)
 
-	// Deduplicate checkout findings: same uses: line appears in every matrix-expanded job context.
-	seenCheckout := make(map[string]bool)
-
 	for jobName, job := range workflow.Workflow.Jobs {
-		// The credentials that actions/checkout persists into .git/config only
-		// leak if this job also uploads an artifact that can include the .git
-		// directory. Compute that once per job so the checkout finding can be
-		// gated to HIGH only when the exposure is real (the actual ArtiPACKED
-		// vulnerability), and reported as a LOW hardening note otherwise.
-		jobUploadsGit := jobUploadsGitDir(job)
+		upload, gitUpload := checkoutUploads(job)
 
 		for stepIdx, step := range job.Steps {
 			stepName := step.Name
@@ -788,59 +720,18 @@ func checkArtipackedVulnerability(workflow parser.WorkflowFile) []Finding {
 
 			// Check for actions/checkout without persist-credentials: false
 			// This is critical for preventing credential persistence in artifacts
-			if step.Uses != "" && strings.Contains(step.Uses, "checkout") {
-				hasPersistCredentials := false
-				persistCredentialsValue := ""
-
-				if step.With != nil {
-					if pc, exists := step.With["persist-credentials"]; exists {
-						hasPersistCredentials = true
-						persistCredentialsValue = fmt.Sprintf("%v", pc)
-					}
-				}
-
-				// Flag if persist-credentials is not explicitly set to false
-				if !hasPersistCredentials || persistCredentialsValue != "false" {
-					pattern := linenum.FindPattern{
-						Key:   "uses",
-						Value: step.Uses,
-					}
-					lineResult := lineMapper.FindLineNumber(pattern)
-					lineNumber := 0
-					if lineResult != nil {
-						lineNumber = lineResult.LineNumber
-					}
-
-					// Deduplicate: same checkout step fires once per matrix job variant.
-					// Safe to `continue` here: checkout and upload/download-artifact checks are
-					// mutually exclusive on step.Uses, so this cannot suppress artifact findings.
-					checkoutKey := fmt.Sprintf("%s:%d", step.Uses, lineNumber)
-					if seenCheckout[checkoutKey] {
-						continue
-					}
-					seenCheckout[checkoutKey] = true
-
-					// A persisted checkout token is only exposed if the same job
-					// uploads an artifact or a workspace-wide cache that can carry
-					// .git with it. Checkout alone is not a finding.
-					if !jobUploadsArtifactOrWorkspaceCache(job) {
-						continue
-					}
-
-					// Default persist-credentials behavior is only HIGH-risk when
-					// this job uploads an artifact that may include .git (where
-					// the token is stored). Otherwise it is a LOW hardening note,
-					// so we don't flag every checkout in the world at HIGH.
+			if stepIdx < upload && isCheckoutAction(step.Uses) && !isLiteralFalse(step.If) {
+				persist := literalInput(step.With["persist-credentials"])
+				if persist != "false" {
 					severity := Low
-					description := "actions/checkout does not set persist-credentials: false and this job uploads an artifact/cache whose path does not include .git"
-					if !hasPersistCredentials {
-						description = "actions/checkout missing persist-credentials: false and this job uploads an artifact/cache whose path does not include .git"
-					}
-					if jobUploadsGit {
+					description := "Checkout can retain credentials for later Git commands in a job that uploads an artifact or cache."
+					_, ref, _ := strings.Cut(step.Uses, "@")
+					major, _ := parseSemanticVersion(ref)
+					// Checkout v6+ keeps the token outside the workspace.
+					if stepIdx < gitUpload && major < 6 {
 						severity = High
-						description = "actions/checkout persists credentials and this job uploads an artifact that may include the .git directory, which can leak the access token (ArtiPACKED)"
+						description = "An upload may include .git and persisted checkout credentials (ArtiPACKED)."
 					}
-
 					findings = append(findings, Finding{
 						RuleID:      "ARTIPACKED_VULNERABILITY",
 						RuleName:    "Credential Persistence Risk",
@@ -850,9 +741,9 @@ func checkArtipackedVulnerability(workflow parser.WorkflowFile) []Finding {
 						FilePath:    workflow.Path,
 						JobName:     jobName,
 						StepName:    stepName,
-						Evidence:    fmt.Sprintf("uses: %s (persist-credentials: %s)", step.Uses, persistCredentialsValue),
+						Evidence:    step.Uses,
 						Remediation: "Add 'persist-credentials: false' to actions/checkout to prevent credential persistence in artifacts",
-						LineNumber:  lineNumber,
+						LineNumber:  stepLine(lineMapper, step),
 					})
 				}
 			}

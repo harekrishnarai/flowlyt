@@ -55,6 +55,51 @@ jobs:
 	}
 }
 
+func TestAnalyze_OnlyDeclaredReferencesCarryData(t *testing.T) {
+	flows := analyze(t, `
+jobs:
+  source:
+    outputs:
+      entry: ${{ steps.emit.outputs.payload }}
+      sibling: ${{ steps.emit.outputs.fixed }}
+      digest: ${{ hashFiles(github.event.issue.body) }}
+      quoted: ${{ 'github.event.issue.title' }}
+      number: ${{ github.event.issue.number }}
+    steps:
+      - id: emit
+        run: |
+          echo "fixed=1" >> "$GITHUB_OUTPUT"; echo "payload=${{ github.event.issue.title }}" >> "$GITHUB_OUTPUT"
+  unused:
+    steps: [{run: echo clean}]
+  unrelated:
+    outputs:
+      invalid: ${{ needs.source.outputs.entry }}
+    steps:
+      - run: echo "${{ needs.source.outputs.entry }}"
+  relay:
+    needs: source
+    outputs:
+      forwarded: ${{ needs.source.outputs.entry }}
+  consume:
+    needs: [unused, relay, unrelated]
+    steps:
+      - run: echo "${{ needs.source.outputs.entry }} ${{ needs.unrelated.outputs.invalid }}"
+      - run: echo "needs.relay.outputs.forwarded"
+      - run: echo "${{ 'needs.relay.outputs.forwarded' }} ${{ hashFiles(needs.relay.outputs.forwarded) }}"
+      - if: needs.relay.outputs.forwarded == 'ok'
+        run: echo "${{ needs.relay.outputs.forwarded }}"
+      - run: echo "${{ needs['relay'].outputs.forwarded }}"
+  clean:
+    needs: source
+    steps:
+      - run: echo "${{ needs.source.outputs.sibling }} ${{ needs.source.outputs.digest }} ${{ needs.source.outputs.quoted }} ${{ needs.source.outputs.number }}"
+`)
+	if len(flows) != 1 || flows[0].SinkExpression != "needs['relay'].outputs.forwarded" ||
+		strings.Join(flows[0].Path, ",") != "source,relay,consume" {
+		t.Fatalf("want only the declared forwarding path, got %+v", flows)
+	}
+}
+
 // Taint must survive an intermediate job that merely forwards the value.
 func TestAnalyze_TaintPropagatesThroughIntermediateJob(t *testing.T) {
 	flows := analyze(t, `

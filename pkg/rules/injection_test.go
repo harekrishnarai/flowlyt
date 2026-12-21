@@ -49,6 +49,111 @@ func findingsWithRuleID(findings []Finding, ruleID string) []Finding {
 }
 
 // ---------------------------------------------------------------------------
+func TestHostedRunnerClassification(t *testing.T) {
+	for _, label := range []string{"ubuntu-24.04-arm", "ubuntu-26.04-arm", "ubuntu-slim", "macos-15-intel", "macos-26-intel", "windows-11-arm", "windows-11-vs2026-arm", "xcode-27", "${{ github.event_name == 'push' && 'ubuntu-latest' || 'macos-15-intel' }}"} {
+		wf := parseWorkflowFromYAML(t, "on: pull_request\njobs:\n  build:\n    runs-on: "+label)
+		if isJobUsingSelfHostedRunner(wf.Workflow.Jobs["build"]) || len(checkRunnerLabels(wf)) != 0 {
+			t.Errorf("misclassified GitHub-hosted runner: %s", label)
+		}
+	}
+	for _, label := range []string{"self-hosted", "ubuntu-24.04-private", "${{ inputs.runner }}", "${{ inputs.runner || success() && 'ubuntu-latest' || 'macos-latest' }}", "${{ success() && 'ubuntu-latest' || 'self-hosted' }}"} {
+		if !isJobUsingSelfHostedRunner(parser.Job{RunsOn: label}) {
+			t.Errorf("missed potential self-hosted runner: %s", label)
+		}
+	}
+}
+
+func TestWorkflowRunCheckout(t *testing.T) {
+	for _, tc := range []struct {
+		ref  string
+		want int
+	}{
+		{"github.event.workflow_run.head_sha", 1},
+		{"github.event.workflow_run.head_branch", 1},
+		{"github.sha", 0},
+	} {
+		wf := parseWorkflowFromYAML(t, `on:
+  workflow_run:
+    workflows: [build]
+    types: [completed]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{`+tc.ref+`}}
+      - run: npm ci`)
+		got := checkUntrustedCheckoutExecution(wf)
+		if len(got) != tc.want || (len(got) > 0 && got[0].LineNumber != 12) {
+			t.Errorf("%s: want %d at execution, got %+v", tc.ref, tc.want, got)
+		}
+	}
+}
+
+func TestCheckoutReplacedBeforeExecution(t *testing.T) {
+	wf := parseWorkflowFromYAML(t, `on: pull_request_target
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@v4
+      - run: npm test`)
+	if got := checkUntrustedCheckoutExecution(wf); len(got) != 0 {
+		t.Fatalf("trusted checkout replaced PR files: %+v", got)
+	}
+	wf.Workflow.Jobs["test"].Steps[1].With = map[string]interface{}{"path": "other"}
+	if got := checkUntrustedCheckoutExecution(wf); len(got) != 1 {
+		t.Fatalf("separate checkout did not replace PR files: %+v", got)
+	}
+}
+
+func TestPinningIsIndependentOfPublisher(t *testing.T) {
+	wf := parseWorkflowFromYAML(t, `on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: 'actions/checkout@v4'
+      - uses: my-org/build@main
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: ./local
+      - uses: docker://alpine@sha256:1234`)
+	wf.RepositoryOwner = "my-org"
+	got := checkUnpinnedAction(wf)
+	if len(got) != 2 || got[0].LineNumber != 6 || got[1].LineNumber != 7 {
+		t.Fatalf("want both mutable refs only, got %+v", got)
+	}
+}
+
+func TestContainsMembership(t *testing.T) {
+	const membership = "contains(github.event.issue.labels.*.name, 'approved')"
+	if hasVulnerableContains(membership) {
+		t.Fatal("array membership is not a substring check")
+	}
+	if !hasVulnerableContains(membership + " || Contains(github.actor, 'admin')") {
+		t.Fatal("separate scalar substring check was missed")
+	}
+}
+
+func TestDirectInterpolationPrecedesValidation(t *testing.T) {
+	wf := parseWorkflowFromYAML(t, `on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          if [[ ! "${{ github.event.inputs.version }}" =~ ^[0-9]+$ ]]; then
+            exit 1
+          fi`)
+	if got := checkInjectionVulnerabilities(wf); len(got) != 1 {
+		t.Fatalf("expected direct injection despite later validation, got %+v", got)
+	}
+}
+
 // EI-001: GITHUB_ENV_UNTRUSTED_WRITE
 // ---------------------------------------------------------------------------
 

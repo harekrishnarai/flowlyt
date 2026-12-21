@@ -793,26 +793,8 @@ jobs:
 	}
 }
 
-// TestArtipackedCheckoutDedup verifies that multiple jobs sharing the same checkout
-// action produce exactly one ARTIPACKED_VULNERABILITY finding, not one per job.
-func TestArtipackedCheckoutDedup(t *testing.T) {
+func TestArtipackedCheckoutLocations(t *testing.T) {
 	rule := findRule(t, "ARTIPACKED_VULNERABILITY")
-
-	countCheckoutFindings := func(yaml string) int {
-		wf := makeWorkflow(t, yaml)
-		n := 0
-		for _, f := range rule.Check(wf) {
-			if f.RuleID == "ARTIPACKED_VULNERABILITY" &&
-				strings.Contains(f.Description, "persist-credentials") {
-				n++
-			}
-		}
-		return n
-	}
-
-	// Two jobs, both using the same checkout action without persist-credentials: false.
-	// FindLineNumber returns the first occurrence, so both jobs resolve to the same
-	// line number and should be collapsed to a single finding.
 	twoJobWorkflow := `
 name: ci
 on: push
@@ -834,8 +816,24 @@ jobs:
           path: dist/
       - run: echo test
 `
-	if n := countCheckoutFindings(twoJobWorkflow); n != 1 {
-		t.Errorf("two jobs with same checkout@v4: want 1 ARTIPACKED checkout finding, got %d", n)
+	wf := makeWorkflow(t, twoJobWorkflow)
+	locations := func() map[string]int {
+		lines := map[string]int{}
+		for _, f := range rule.Check(wf) {
+			if f.RuleName == "Credential Persistence Risk" {
+				lines[f.JobName] = f.LineNumber
+			}
+		}
+		return lines
+	}
+	if lines := locations(); len(lines) != 2 || lines["build"] != 8 || lines["test"] != 16 {
+		t.Fatalf("identical checkout references must be located independently: %v", lines)
+	}
+	build := wf.Workflow.Jobs["build"]
+	build.Steps = build.Steps[:1]
+	wf.Workflow.Jobs["build"] = build
+	if lines := locations(); len(lines) != 1 || lines["test"] != 16 {
+		t.Fatalf("checkout without upload masked a different job: %v", lines)
 	}
 }
 

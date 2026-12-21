@@ -23,6 +23,8 @@ import (
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 )
 
+const eventWorkflowRun = "workflow_run"
+
 // artifactDownloadActions lists known artifact download actions that pull from workflow runs.
 var artifactDownloadActions = []string{
 	"dawidd6/action-download-artifact",
@@ -166,21 +168,21 @@ func isWorkflowRunTrigger(workflow parser.WorkflowFile) bool {
 
 	switch v := on.(type) {
 	case string:
-		return v == "workflow_run"
+		return v == eventWorkflowRun
 	case []interface{}:
 		for _, item := range v {
-			if s, ok := item.(string); ok && s == "workflow_run" {
+			if s, ok := item.(string); ok && s == eventWorkflowRun {
 				return true
 			}
 		}
 	case map[interface{}]interface{}:
 		for key := range v {
-			if s, ok := key.(string); ok && s == "workflow_run" {
+			if s, ok := key.(string); ok && s == eventWorkflowRun {
 				return true
 			}
 		}
 	case map[string]interface{}:
-		if _, ok := v["workflow_run"]; ok {
+		if _, ok := v[eventWorkflowRun]; ok {
 			return true
 		}
 	}
@@ -208,6 +210,9 @@ func artifactDownloadStep(job parser.Job) (parser.Step, bool) {
 // action step, or the first line of its `run:` script for a shell step. It
 // returns 0 when the step cannot be located, which callers treat as unknown.
 func stepLine(mapper *linenum.LineMapper, step parser.Step) int {
+	if step.UsesLine > 0 {
+		return step.UsesLine
+	}
 	key, value := "uses", step.Uses
 	if value == "" {
 		key, value = "run", firstNonEmptyLine(step.Run)

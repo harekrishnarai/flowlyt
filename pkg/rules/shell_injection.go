@@ -184,287 +184,75 @@ func checkShellInjectionVulnerabilities(workflow parser.WorkflowFile) []Finding 
 	return findings
 }
 
-// checkSelfHostedRunnerSecurity detects security issues with self-hosted runners
+func runnerExposure(on any) Severity {
+	severity := Low
+	for _, event := range extractTriggerNames(on) {
+		switch event {
+		case triggerPullRequest, "pull_request_target", "pull_request_review", "pull_request_review_comment":
+			return Critical
+		case "issues", "issue_comment", "repository_dispatch", eventWorkflowRun, "discussion", "discussion_comment", "public", "gollum":
+			severity = Medium
+		}
+	}
+	return severity
+}
+
 func checkSelfHostedRunnerSecurity(workflow parser.WorkflowFile) []Finding {
+	severity := runnerExposure(workflow.Workflow.On)
+	if severity == Low {
+		return nil
+	}
+	return runnerFindings(workflow, severity)
+}
+
+func checkSelfHostedPolicy(workflow parser.WorkflowFile) []Finding {
+	if runnerExposure(workflow.Workflow.On) != Low {
+		return nil
+	}
+	return runnerFindings(workflow, Low)
+}
+
+func runnerFindings(workflow parser.WorkflowFile, exposure Severity) []Finding {
 	var findings []Finding
-	lineMapper := linenum.NewLineMapper(workflow.Content)
-
-	// Check if workflow can be triggered by pull requests from forks or other untrusted events
-	isPRTriggered := isPullRequestTriggered(workflow)
-	hasUntrustedTriggers := hasUntrustedWorkflowTriggers(workflow)
-
-	// Check each job for self-hosted runner usage
-	for jobName, job := range workflow.Workflow.Jobs {
-		if isJobUsingSelfHostedRunner(job) {
-			// Find line number for runs-on
-			pattern := linenum.FindPattern{
-				Key:   "runs-on",
-				Value: getRunsOnValue(job),
-			}
-			lineResult := lineMapper.FindLineNumber(pattern)
-			lineNumber := 0
-			if lineResult != nil {
-				lineNumber = lineResult.LineNumber
-			}
-
-			// Only flag self-hosted runners when they are exposed to untrusted triggers
-			if isPRTriggered {
-				findings = append(findings, Finding{
-					RuleID:      "SELF_HOSTED_RUNNER_SECURITY",
-					RuleName:    "Self-Hosted Runner Security Risk",
-					Description: "Job uses self-hosted runner and can be triggered by pull requests, allowing potential code execution on your infrastructure",
-					Severity:    Critical,
-					Category:    AccessControl,
-					FilePath:    workflow.Path,
-					JobName:     jobName,
-					StepName:    "",
-					Evidence:    getRunsOnValue(job),
-					Remediation: "Consider using GitHub-hosted runners for public repositories, or restrict self-hosted runners to trusted events only",
-					LineNumber:  lineNumber,
-				})
-			} else if hasUntrustedTriggers {
-				findings = append(findings, Finding{
-					RuleID:      "SELF_HOSTED_RUNNER_SECURITY",
-					RuleName:    "Self-Hosted Runner Security Risk",
-					Description: "Job uses self-hosted runner with potentially untrusted triggers, which may have security implications",
-					Severity:    Medium,
-					Category:    AccessControl,
-					FilePath:    workflow.Path,
-					JobName:     jobName,
-					StepName:    "",
-					Evidence:    getRunsOnValue(job),
-					Remediation: "Review trigger events and consider using GitHub-hosted runners for workflows triggered by external events",
-					LineNumber:  lineNumber,
-				})
-			}
-			// If the workflow only has trusted triggers (push, workflow_dispatch to main branch, etc.),
-			// don't flag the self-hosted runner as a security risk
+	var mapper *linenum.LineMapper
+	for name, job := range workflow.Workflow.Jobs {
+		kind := classifyRunner(job.RunsOn, job.Strategy["matrix"])
+		if kind == runnerManaged || (exposure == Low && kind != runnerSelfHosted) {
+			continue
 		}
+		f := Finding{
+			RuleID:      "SELF_HOSTED_RUNNER_SECURITY",
+			RuleName:    "Self-Hosted Runner Security Risk",
+			Description: "An externally triggered job can select a self-hosted runner and execute code on your infrastructure",
+			Severity:    exposure,
+			Category:    AccessControl,
+			FilePath:    workflow.Path,
+			JobName:     name,
+			Evidence:    getRunsOnValue(job),
+			Remediation: "Restrict self-hosted runners to trusted events or use GitHub-hosted runners",
+		}
+		switch {
+		case exposure == Low:
+			f.RuleID = "SELF_HOSTED_RUNNER_POLICY"
+			f.RuleName = "Self-Hosted Runner Policy"
+			f.Description = "This job can select a self-hosted runner"
+			f.Remediation = "Review runner access and isolate jobs on clean, ephemeral runners"
+		case kind == runnerUnknown:
+			f.Severity = Medium
+			f.Description = "An externally triggered job selects an unverified runner that may be self-hosted"
+			f.Remediation = "Verify the runner group and restrict dynamic runner selection to approved labels"
+		case exposure == Critical:
+			f.Description = "Pull requests can trigger a job that selects a self-hosted runner, risking code execution on your infrastructure"
+		}
+		if mapper == nil {
+			mapper = linenum.NewLineMapper(workflow.Content)
+		}
+		if line := mapper.FindLineNumber(linenum.FindPattern{Key: "runs-on", Value: f.Evidence}); line != nil {
+			f.LineNumber = line.LineNumber
+		}
+		findings = append(findings, f)
 	}
-
 	return findings
-}
-
-// isPullRequestTriggered checks if workflow can be triggered by pull requests
-func isPullRequestTriggered(workflow parser.WorkflowFile) bool {
-	prEvents := []string{
-		triggerPullRequest,
-		"pull_request_target",
-		"pull_request_review",
-		"pull_request_review_comment",
-	}
-
-	if workflow.Workflow.On == nil {
-		return false
-	}
-
-	switch on := workflow.Workflow.On.(type) {
-	case string:
-		for _, event := range prEvents {
-			if on == event {
-				return true
-			}
-		}
-	case []interface{}:
-		for _, eventInterface := range on {
-			if eventStr, ok := eventInterface.(string); ok {
-				for _, event := range prEvents {
-					if eventStr == event {
-						return true
-					}
-				}
-			}
-		}
-	case map[interface{}]interface{}:
-		for eventInterface := range on {
-			if eventStr, ok := eventInterface.(string); ok {
-				for _, event := range prEvents {
-					if eventStr == event {
-						return true
-					}
-				}
-			}
-		}
-	case map[string]interface{}:
-		for eventStr := range on {
-			for _, event := range prEvents {
-				if eventStr == event {
-					return true
-				}
-			}
-		}
-	}
-
-	return false
-}
-
-// hasUntrustedWorkflowTriggers checks if workflow has triggers that might be untrusted
-func hasUntrustedWorkflowTriggers(workflow parser.WorkflowFile) bool {
-	// Events that might be triggered by external or untrusted sources
-	untrustedEvents := []string{
-		"issues",
-		"issue_comment",
-		"repository_dispatch",
-		"workflow_run",
-		"schedule", // While not untrusted per se, scheduled jobs on self-hosted can be concerning
-		"discussion",
-		"discussion_comment",
-		"public", // Repository made public
-		"gollum", // Wiki updates
-	}
-
-	if workflow.Workflow.On == nil {
-		return false
-	}
-
-	switch on := workflow.Workflow.On.(type) {
-	case string:
-		for _, event := range untrustedEvents {
-			if on == event {
-				return true
-			}
-		}
-	case []interface{}:
-		for _, eventInterface := range on {
-			if eventStr, ok := eventInterface.(string); ok {
-				for _, event := range untrustedEvents {
-					if eventStr == event {
-						return true
-					}
-				}
-			}
-		}
-	case map[interface{}]interface{}:
-		for eventInterface := range on {
-			if eventStr, ok := eventInterface.(string); ok {
-				for _, event := range untrustedEvents {
-					if eventStr == event {
-						return true
-					}
-				}
-			}
-		}
-	case map[string]interface{}:
-		for eventStr := range on {
-			for _, event := range untrustedEvents {
-				if eventStr == event {
-					return true
-				}
-			}
-		}
-	}
-
-	return false
-}
-
-// isJobUsingSelfHostedRunner checks if a job uses self-hosted runners
-func isJobUsingSelfHostedRunner(job parser.Job) bool {
-	// GitHub-hosted runner labels (exact matches)
-	githubHostedRunners := map[string]bool{
-		"ubuntu-latest":          true,
-		"ubuntu-20.04":           true,
-		"ubuntu-18.04":           true,
-		"ubuntu-22.04":           true,
-		"ubuntu-24.04":           true,
-		"windows-latest":         true,
-		"windows-2019":           true,
-		"windows-2022":           true,
-		"macos-latest":           true,
-		"macos-11":               true,
-		"macos-12":               true,
-		"macos-13":               true,
-		"macos-14":               true,
-		"macos-15":               true,
-		"macos-latest-large":     true,
-		"macos-latest-xlarge":    true,
-		"ubuntu-latest-4-cores":  true,
-		"ubuntu-latest-8-cores":  true,
-		"ubuntu-latest-16-cores": true,
-	}
-
-	// Known managed runner prefixes from trusted CI-as-a-service providers
-	// (Namespace.so, Actuated, BuildJet, etc.)
-	managedRunnerPrefixes := []string{
-		"namespace-profile-",
-		"nscloud-",
-		"buildjet-",
-		"actuated-",
-		"ubuntu-slim",
-	}
-
-	// GitHub variant runner patterns: ubuntu-latest-4-cores, macos-13-large, windows-2022-16core
-	githubVariantPatterns := []*regexp.Regexp{
-		regexp.MustCompile(`^ubuntu-(latest|[0-9]+\.[0-9]+)(-\d+-cores?|-xl)?$`),
-		regexp.MustCompile(`^macos-(latest|[0-9]+)(-large|-xlarge)?$`),
-		regexp.MustCompile(`^windows-(latest|[0-9]+)(-\d+core)?$`),
-	}
-
-	isManaged := func(label string) bool {
-		if githubHostedRunners[label] {
-			return true
-		}
-		lower := strings.ToLower(label)
-		for _, prefix := range managedRunnerPrefixes {
-			if strings.HasPrefix(lower, prefix) {
-				return true
-			}
-		}
-		for _, pattern := range githubVariantPatterns {
-			if pattern.MatchString(lower) {
-				return true
-			}
-		}
-		return false
-	}
-
-	switch runsOn := job.RunsOn.(type) {
-	case string:
-		// Matrix expansions can't be resolved statically — skip
-		if strings.Contains(runsOn, "${{ matrix.") || strings.Contains(runsOn, "${{matrix.") {
-			return false
-		}
-		// Other dynamic expressions (e.g. inputs.runner) may resolve to self-hosted
-		if strings.Contains(runsOn, "${{") {
-			return true
-		}
-		return !isManaged(runsOn)
-	case []interface{}:
-		for _, runner := range runsOn {
-			if runnerStr, ok := runner.(string); ok {
-				// Matrix expansions can't be resolved statically — skip this label
-				if strings.Contains(runnerStr, "${{ matrix.") || strings.Contains(runnerStr, "${{matrix.") {
-					continue
-				}
-				// Other dynamic expressions may resolve to self-hosted
-				if strings.Contains(runnerStr, "${{") {
-					return true
-				}
-				if !isManaged(runnerStr) {
-					return true
-				}
-			}
-		}
-	}
-
-	return false
-}
-
-// getRunsOnValue returns the runs-on value as a string for evidence
-func getRunsOnValue(job parser.Job) string {
-	switch runsOn := job.RunsOn.(type) {
-	case string:
-		return runsOn
-	case []interface{}:
-		var runners []string
-		for _, runner := range runsOn {
-			if runnerStr, ok := runner.(string); ok {
-				runners = append(runners, runnerStr)
-			}
-		}
-		return strings.Join(runners, ", ")
-	default:
-		return "Unknown runner configuration"
-	}
 }
 
 // checkScriptInjectionVulnerabilities detects inline script injection vulnerabilities

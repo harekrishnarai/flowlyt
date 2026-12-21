@@ -19,11 +19,15 @@ package ast
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
 // Data type identifiers used for flow compatibility checks.
-const dataTypeSecret = "secret"
+const (
+	dataTypeSecret  = "secret"
+	dataTypeNetwork = "network"
+)
 
 // DataFlowAnalyzer tracks data flow through the workflow
 type DataFlowAnalyzer struct {
@@ -135,104 +139,66 @@ func (dfa *DataFlowAnalyzer) AnalyzeDataFlowWithCallGraph(workflow *WorkflowAST,
 
 // traceDataFlowsWithCallGraph uses call graph for more accurate analysis
 func (dfa *DataFlowAnalyzer) traceDataFlowsWithCallGraph(workflow *WorkflowAST, callGraph *CallGraph) {
-	// 🚀 PERFORMANCE FIX: Use efficient O(V+E) graph traversal instead of O(n²)
-	for sourceID, source := range dfa.sources {
-		// Find only reachable sinks for this source using BFS (O(V+E) per source)
-		reachableSinks := dfa.findReachableSinksForSource(source, callGraph)
-
-		for _, sinkInfo := range reachableSinks {
-			// Only create flows for sinks that have actual data dependencies
-			if dfa.hasActualDataFlow(source, sinkInfo.sink, sinkInfo.path) {
-				severity := dfa.calculateFlowSeverity(source, sinkInfo.sink)
-				risk := dfa.calculateFlowRisk(source, sinkInfo.sink)
-
-				flow := &DataFlow{
-					SourceID:   sourceID,
-					SinkID:     sinkInfo.sink.ID,
-					Path:       sinkInfo.path,
-					Tainted:    source.Tainted,
-					Severity:   severity,
-					Risk:       risk,
-					SourceName: source.Name,
-					SinkName:   sinkInfo.sink.Name,
-					SinkType:   sinkInfo.sink.Type,
-				}
-				dfa.flows = append(dfa.flows, flow)
-			}
-		}
+	if len(dfa.sinks) == 0 || len(dfa.sources) == 0 {
+		return
 	}
-}
-
-// SinkInfo contains sink and path information
-type SinkInfo struct {
-	sink *DataSink
-	path []string
-}
-
-// findReachableSinksForSource efficiently finds all reachable sinks for a source
-func (dfa *DataFlowAnalyzer) findReachableSinksForSource(source *DataSource, callGraph *CallGraph) []SinkInfo {
-	var result []SinkInfo
-	visited := make(map[string]bool)
-	queue := []string{source.NodeID}
+	// Several variables can originate at one step. Visit the graph once
+	// per source node, not once per variable, and only inspect local sinks.
+	sinks := make(map[string][]*DataSink)
+	for _, sink := range dfa.sinks {
+		sinks[sink.NodeID] = append(sinks[sink.NodeID], sink)
+	}
+	sources := make(map[string][]*DataSource)
+	for _, source := range dfa.sources {
+		sources[source.NodeID] = append(sources[source.NodeID], source)
+	}
 	parent := make(map[string]string)
-
-	for len(queue) > 0 {
-		currentNode := queue[0]
-		queue = queue[1:]
-
-		if visited[currentNode] {
-			continue
-		}
-		visited[currentNode] = true
-
-		// Check if this node has sinks
-		for _, sink := range dfa.sinks {
-			if sink.NodeID == currentNode {
-				// Reconstruct path from source to this sink
-				path := dfa.reconstructPath(source.NodeID, currentNode, parent)
-				result = append(result, SinkInfo{
-					sink: sink,
-					path: path,
-				})
+	var queue []string
+	for start, group := range sources {
+		clear(parent)
+		parent[start] = start
+		queue = append(queue[:0], start)
+		for i := 0; i < len(queue); i++ {
+			node := queue[i]
+			for _, sink := range sinks[node] {
+				for _, source := range group {
+					if !dfa.hasActualDataFlow(source, sink) {
+						continue
+					}
+					dfa.flows = append(dfa.flows, &DataFlow{
+						SourceID:   source.ID,
+						SinkID:     sink.ID,
+						Path:       dfa.reconstructPath(start, node, parent),
+						Tainted:    source.Tainted,
+						Severity:   dfa.calculateFlowSeverity(source, sink),
+						Risk:       dfa.calculateFlowRisk(source, sink),
+						SourceName: source.Name,
+						SinkName:   sink.Name,
+						SinkType:   sink.Type,
+					})
+				}
 			}
-		}
-
-		// Add connected nodes to queue
-		edges := callGraph.GetEdges(currentNode)
-		for _, nextNode := range edges {
-			if !visited[nextNode] {
-				parent[nextNode] = currentNode
-				queue = append(queue, nextNode)
+			for _, next := range callGraph.GetEdges(node) {
+				if _, seen := parent[next]; !seen {
+					parent[next] = node
+					queue = append(queue, next)
+				}
 			}
 		}
 	}
-
-	return result
 }
 
-// reconstructPath builds the path from source to sink
 func (dfa *DataFlowAnalyzer) reconstructPath(start, end string, parent map[string]string) []string {
-	if start == end {
-		return []string{start}
+	path := []string{end}
+	for end != start {
+		end = parent[end]
+		path = append(path, end)
 	}
-
-	path := []string{}
-	current := end
-
-	for current != "" && current != start {
-		path = append([]string{current}, path...)
-		current = parent[current]
-	}
-
-	if current == start {
-		path = append([]string{start}, path...)
-	}
-
+	slices.Reverse(path)
 	return path
 }
 
-// hasActualDataFlow checks if there's a real data dependency between source and sink
-func (dfa *DataFlowAnalyzer) hasActualDataFlow(source *DataSource, sink *DataSink, path []string) bool {
+func (dfa *DataFlowAnalyzer) hasActualDataFlow(source *DataSource, sink *DataSink) bool {
 	// 🎯 ACCURACY FIX: Filter out unrelated data flows
 
 	// 1. Check if source and sink are data-type compatible
@@ -241,7 +207,7 @@ func (dfa *DataFlowAnalyzer) hasActualDataFlow(source *DataSource, sink *DataSin
 	}
 
 	// 2. Check if the path involves actual data usage (not just reachability)
-	if !dfa.pathInvolvesSameData(source, sink, path) {
+	if !dfa.pathInvolvesSameData(source, sink) {
 		return false
 	}
 
@@ -268,7 +234,7 @@ func (dfa *DataFlowAnalyzer) areDataTypesCompatible(source *DataSource, sink *Da
 	// Secrets should only flow to specific secure contexts
 	if source.Type == dataTypeSecret {
 		return sink.Type == "action_input" || sink.Type == "env" ||
-			(sink.Type == "network" && sink.Sensitive) ||
+			(sink.Type == dataTypeNetwork && sink.Sensitive) ||
 			(sink.Type == "log" && sink.Sensitive)
 	}
 
@@ -286,7 +252,7 @@ func (dfa *DataFlowAnalyzer) areDataTypesCompatible(source *DataSource, sink *Da
 }
 
 // pathInvolvesSameData checks if the path actually involves the same data
-func (dfa *DataFlowAnalyzer) pathInvolvesSameData(source *DataSource, sink *DataSink, path []string) bool {
+func (dfa *DataFlowAnalyzer) pathInvolvesSameData(source *DataSource, sink *DataSink) bool {
 	// If source and sink have similar names, likely related
 	if strings.Contains(strings.ToLower(sink.Name), strings.ToLower(source.Name)) ||
 		strings.Contains(strings.ToLower(source.Name), strings.ToLower(sink.Name)) {
@@ -500,47 +466,32 @@ func (dfa *DataFlowAnalyzer) identifyDataSinks(workflow *WorkflowAST) {
 	}
 }
 
+var shellSinks = []struct {
+	pattern    *regexp.Regexp
+	kind, risk string
+}{
+	{regexp.MustCompile(`curl\s+[^|\s]*\$\{[^}]+\}`), dataTypeNetwork, "network_exfiltration"},
+	{regexp.MustCompile(`wget\s+[^|\s]*\$\{[^}]+\}`), dataTypeNetwork, "network_exfiltration"},
+	{regexp.MustCompile(`nc\s+[^|\s]*\$\{[^}]+\}`), dataTypeNetwork, "network_exfiltration"},
+	{regexp.MustCompile(`ssh\s+[^|\s]*\$\{[^}]+\}`), dataTypeNetwork, "ssh_exfiltration"},
+	{regexp.MustCompile(`scp\s+[^|\s]*\$\{[^}]+\}`), dataTypeNetwork, "file_transfer"},
+	{regexp.MustCompile(`rsync\s+[^|\s]*\$\{[^}]+\}`), dataTypeNetwork, "file_transfer"},
+	{regexp.MustCompile(`echo\s+[^|]*\$\{[^}]+\}[^|]*>\s*[^|\s]+`), "file", "file_write"},
+	{regexp.MustCompile(`cat\s+[^|]*\$\{[^}]+\}[^|]*>\s*[^|\s]+`), "file", "file_write"},
+	{regexp.MustCompile(`printf\s+[^|]*\$\{[^}]+\}[^|]*>\s*[^|\s]+`), "file", "file_write"},
+	{regexp.MustCompile(`echo\s+[^|>]*\$\{[^}]+\}`), "log", "console_log"},
+	{regexp.MustCompile(`printf\s+[^|>]*\$\{[^}]+\}`), "log", "console_log"},
+	{regexp.MustCompile(`logger\s+[^|>]*\$\{[^}]+\}`), "log", "system_log"},
+}
+
 func (dfa *DataFlowAnalyzer) analyzeShellCommandSinks(nodeID, command string) {
-	// Network-based sinks (potential data exfiltration)
-	networkPatterns := map[string]string{
-		`curl\s+[^|\s]*\$\{[^}]+\}`:  "network_exfiltration",
-		`wget\s+[^|\s]*\$\{[^}]+\}`:  "network_exfiltration",
-		`nc\s+[^|\s]*\$\{[^}]+\}`:    "network_exfiltration",
-		`ssh\s+[^|\s]*\$\{[^}]+\}`:   "ssh_exfiltration",
-		`scp\s+[^|\s]*\$\{[^}]+\}`:   "file_transfer",
-		`rsync\s+[^|\s]*\$\{[^}]+\}`: "file_transfer",
+	if !strings.Contains(command, "${") {
+		return
 	}
-
-	// File-based sinks
-	filePatterns := map[string]string{
-		`echo\s+[^|]*\$\{[^}]+\}[^|]*>\s*[^|\s]+`:   "file_write",
-		`cat\s+[^|]*\$\{[^}]+\}[^|]*>\s*[^|\s]+`:    "file_write",
-		`printf\s+[^|]*\$\{[^}]+\}[^|]*>\s*[^|\s]+`: "file_write",
-	}
-
-	// Logging sinks (might expose sensitive data)
-	loggingPatterns := map[string]string{
-		`echo\s+[^|>]*\$\{[^}]+\}`:   "console_log",
-		`printf\s+[^|>]*\$\{[^}]+\}`: "console_log",
-		`logger\s+[^|>]*\$\{[^}]+\}`: "system_log",
-	}
-
-	allPatterns := []map[string]string{networkPatterns, filePatterns, loggingPatterns}
-	sinkTypes := []string{"network", "file", "log"}
-
-	for i, patterns := range allPatterns {
-		for pattern, riskType := range patterns {
-			if matched, _ := regexp.MatchString(pattern, command); matched {
-				sink := &DataSink{
-					ID:        fmt.Sprintf("shell_%s_%s_%d", nodeID, riskType, len(dfa.sinks)),
-					Type:      sinkTypes[i],
-					Name:      riskType,
-					NodeID:    nodeID,
-					Sensitive: true, // Shell commands with variables are considered sensitive
-					Command:   command,
-				}
-				dfa.sinks[sink.ID] = sink
-			}
+	for _, rule := range shellSinks {
+		if rule.pattern.MatchString(command) {
+			id := fmt.Sprintf("shell_%s_%s_%d", nodeID, rule.risk, len(dfa.sinks))
+			dfa.sinks[id] = &DataSink{ID: id, Type: rule.kind, Name: rule.risk, NodeID: nodeID, Sensitive: true, Command: command}
 		}
 	}
 }
@@ -562,60 +513,32 @@ func (dfa *DataFlowAnalyzer) extractActionOutputs(actionName string) []string {
 	return []string{} // Unknown action, assume no outputs for now
 }
 
+var githubContext = regexp.MustCompile(`\$\{\{\s*(github\.(?:token|actor|repository|ref|sha|run_id|run_number|event))\s*\}\}`)
+
 func (dfa *DataFlowAnalyzer) extractGitHubContextSources(stepNodeID string, step *StepNode) {
-	// Extract GitHub context references from step
-	contexts := []string{
-		"github.token", "github.actor", "github.repository", "github.ref",
-		"github.sha", "github.run_id", "github.run_number", "github.event",
-	}
-
-	// Check in various fields for GitHub context usage
-	fields := []string{step.Run}
-	for _, value := range step.With {
-		fields = append(fields, value)
-	}
-	for _, value := range step.Env {
-		fields = append(fields, value)
-	}
-
-	for _, field := range fields {
-		for _, context := range contexts {
-			pattern := fmt.Sprintf(`\$\{\{\s*%s\s*\}\}`, regexp.QuoteMeta(context))
-			if matched, _ := regexp.MatchString(pattern, field); matched {
-				source := &DataSource{
-					ID:      fmt.Sprintf("github_context_%s_%s", stepNodeID, strings.ReplaceAll(context, ".", "_")),
-					Type:    "github_context",
-					Name:    context,
-					NodeID:  stepNodeID,
-					Tainted: context == "github.token", // GitHub token is always sensitive
-					Origin:  "github_context",
-					Value:   context,
-				}
-				dfa.sources[source.ID] = source
+	collect := func(field string) {
+		for _, match := range githubContext.FindAllStringSubmatch(field, -1) {
+			context := match[1]
+			id := fmt.Sprintf("github_context_%s_%s", stepNodeID, strings.ReplaceAll(context, ".", "_"))
+			dfa.sources[id] = &DataSource{
+				ID: id, Type: "github_context", Name: context, NodeID: stepNodeID,
+				Tainted: context == "github.token", Origin: "github_context", Value: context,
 			}
 		}
 	}
+	collect(step.Run)
+	for _, value := range step.With {
+		collect(value)
+	}
+	for _, value := range step.Env {
+		collect(value)
+	}
 }
 
-func (dfa *DataFlowAnalyzer) isSensitiveValue(value string) bool {
-	sensitivePatterns := []string{
-		`\$\{\{\s*secrets\.`,     // References to secrets
-		`\$\{\{\s*github\.token`, // GitHub token
-		`(?i)password`,           // Password-like values
-		`(?i)secret`,             // Secret-like values
-		`(?i)key`,                // Key-like values
-		`(?i)token`,              // Token-like values
-		`(?i)credential`,         // Credential-like values
-		`(?i)api[_-]?key`,        // API keys
-		`(?i)private[_-]?key`,    // Private keys
-	}
+var sensitiveValue = regexp.MustCompile(`(?i)password|secret|key|token|credential`)
 
-	for _, pattern := range sensitivePatterns {
-		if matched, _ := regexp.MatchString(pattern, value); matched {
-			return true
-		}
-	}
-	return false
+func (dfa *DataFlowAnalyzer) isSensitiveValue(value string) bool {
+	return sensitiveValue.MatchString(value)
 }
 
 func (dfa *DataFlowAnalyzer) isSensitiveActionInput(actionName, inputName string) bool {
@@ -848,7 +771,7 @@ func (dfa *DataFlowAnalyzer) findShortestPath(start, end string) []string {
 func (dfa *DataFlowAnalyzer) calculateFlowSeverity(source *DataSource, sink *DataSink) string {
 	if source.Tainted && sink.Sensitive {
 		switch sink.Type {
-		case "network":
+		case dataTypeNetwork:
 			return "CRITICAL" // Tainted data leaving via the network
 		case "log":
 			if source.Type == dataTypeSecret {
@@ -875,7 +798,7 @@ func (dfa *DataFlowAnalyzer) calculateFlowSeverity(source *DataSource, sink *Dat
 }
 
 func (dfa *DataFlowAnalyzer) calculateFlowRisk(source *DataSource, sink *DataSink) string {
-	if source.Type == dataTypeSecret && sink.Type == "network" {
+	if source.Type == dataTypeSecret && sink.Type == dataTypeNetwork {
 		return "Secret exposure via network call"
 	}
 	if source.Type == dataTypeSecret && sink.Type == "log" {

@@ -174,7 +174,7 @@ func (g *Generator) addSARIFResult(run *sarif.Run, finding rules.Finding) {
 		if finding.EndColumn > 0 {
 			region.WithEndColumn(finding.EndColumn)
 		}
-		if codeContext := buildCodeContext(finding.FilePath, finding.LineNumber); codeContext != nil {
+		if codeContext := g.buildCodeContext(finding.FilePath, finding.LineNumber); codeContext != nil {
 			region.WithSnippet(sarif.NewArtifactContent().WithText(formatSnippetRaw(codeContext.Lines)))
 		}
 		location.WithRegion(region)

@@ -18,6 +18,7 @@ package report
 
 import (
 	"fmt"
+	"os"
 	"strings"
 )
 
@@ -37,40 +38,38 @@ type CodeContext struct {
 	Snippet    string     `json:"snippet"`
 }
 
-func buildCodeContext(filePath string, lineNumber int) *CodeContext {
-	if filePath == "" || lineNumber == 0 {
+func (g *Generator) buildCodeContext(filePath string, lineNumber int) *CodeContext {
+	if filePath == "" || lineNumber <= 0 {
 		return nil
 	}
-
-	lines := loadFileLines(filePath, lineNumber)
-	if len(lines) == 0 {
+	if g.sources == nil {
+		g.sources = make(map[string][]string)
+		// Snippets (including neighboring findings) must not reprint a
+		// credential that was masked in the evidence. It can span lines.
+		for _, f := range g.Result.Findings {
+			switch f.RuleID {
+			case "HARDCODED_SECRET", "HARDCODED_CONTAINER_CREDENTIALS", "MCP_SECRET_IN_ENV", "SERVICES_CREDENTIALS":
+				g.sources[f.FilePath] = nil
+			}
+		}
+	}
+	lines, ok := g.sources[filePath]
+	if !ok {
+		if content, err := os.ReadFile(filePath); err == nil {
+			lines = strings.Split(string(content), "\n")
+		}
+		g.sources[filePath] = lines
+	}
+	if lineNumber > len(lines) {
 		return nil
 	}
-
-	minLine := lineNumber
-	maxLine := lineNumber
-	for lineNo := range lines {
-		if lineNo < minLine {
-			minLine = lineNo
-		}
-		if lineNo > maxLine {
-			maxLine = lineNo
-		}
-	}
-
-	orderedLines := make([]CodeLine, 0, len(lines))
+	minLine, maxLine := max(1, lineNumber-4), min(len(lines), lineNumber+2)
+	orderedLines := make([]CodeLine, 0, maxLine-minLine+1)
 	for i := minLine; i <= maxLine; i++ {
-		content, exists := lines[i]
-		if !exists {
-			continue
-		}
 		orderedLines = append(orderedLines, CodeLine{
-			Line:      i,
-			Content:   content,
-			Highlight: i == lineNumber,
+			Line: i, Content: lines[i-1], Highlight: i == lineNumber,
 		})
 	}
-
 	snippet := formatSnippet(orderedLines)
 
 	return &CodeContext{

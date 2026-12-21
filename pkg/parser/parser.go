@@ -74,12 +74,50 @@ type Step struct {
 	ID               string                 `yaml:"id,omitempty"`
 	If               string                 `yaml:"if,omitempty"`
 	Uses             string                 `yaml:"uses,omitempty"`
+	UsesLine         int                    `yaml:"-" json:"-"`
+	WithExpression   string                 `yaml:"-" json:"-"`
+	EnvExpression    string                 `yaml:"-" json:"-"`
 	Run              string                 `yaml:"run,omitempty"`
 	Shell            string                 `yaml:"shell,omitempty"`
 	With             map[string]interface{} `yaml:"with,omitempty"`
 	Env              map[string]string      `yaml:"env,omitempty"`
 	ContinueOnError  interface{}            `yaml:"continue-on-error,omitempty"` // bool or ${{ }} expression
 	WorkingDirectory string                 `yaml:"working-directory,omitempty"`
+}
+
+// UnmarshalYAML keeps whole-map expressions separate from literal keys.
+// An opaque env or with value must not discard the other steps in a workflow.
+func (s *Step) UnmarshalYAML(node *yaml.Node) error {
+	type plain Step
+	*s = Step{}
+	if node.Kind != yaml.MappingNode {
+		return node.Decode((*plain)(s))
+	}
+	mapping := *node
+	for i := 0; i < len(node.Content); i += 2 {
+		key, value := node.Content[i], node.Content[i+1]
+		if key.Value == "uses" {
+			s.UsesLine = key.Line
+		}
+		if (key.Value != "env" && key.Value != "with") || value.Kind != yaml.ScalarNode {
+			continue
+		}
+		expr := strings.TrimSpace(value.Value)
+		if !strings.HasPrefix(expr, "${{") || !strings.HasSuffix(expr, "}}") || strings.TrimSpace(expr[3:len(expr)-2]) == "" {
+			continue
+		}
+		if s.EnvExpression == "" && s.WithExpression == "" {
+			mapping.Content = append([]*yaml.Node(nil), node.Content...)
+		}
+		if key.Value == "env" {
+			s.EnvExpression = expr
+		} else {
+			s.WithExpression = expr
+		}
+		// Keep the key so the decoder still rejects duplicate fields.
+		mapping.Content[i+1] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!null"}
+	}
+	return mapping.Decode((*plain)(s))
 }
 
 // FindWorkflows searches for GitHub Actions workflow files in a repository

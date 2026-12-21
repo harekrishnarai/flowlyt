@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/harekrishnarai/flowlyt/v2/pkg/analysis/jobgraph"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/rules"
 )
@@ -33,10 +34,7 @@ func Analyze(workflow parser.WorkflowFile) []rules.Finding {
 	if !bytes.Contains(workflow.Content, []byte("${{")) {
 		return nil
 	}
-	a := &analyzer{
-		workflow: workflow,
-		locator:  newLocator(workflow.Content),
-	}
+	a := &analyzer{workflow: workflow}
 	a.analyze()
 	return a.findings
 }
@@ -58,28 +56,51 @@ type analyzer struct {
 
 func (a *analyzer) analyze() {
 	jobs := a.workflow.Workflow.Jobs
-	names := make([]string, 0, len(jobs))
-	for name := range jobs {
-		names = append(names, name)
+	// Keep the sorted, graph-free path when no job can export data.
+	if len(jobs) > 1 {
+		for _, job := range jobs {
+			if len(job.Outputs) != 0 {
+				a.analyzeGraph(jobgraph.Build(a.workflow.Workflow))
+				return
+			}
+		}
 	}
-	sort.Strings(names)
-	for _, name := range names {
-		a.analyzeJob(name, jobs[name])
+	for _, name := range sortedKeys(jobs) {
+		a.analyzeJob(name, jobs[name], nil)
 	}
 }
 
-func (a *analyzer) analyzeJob(jobName string, job parser.Job) {
+func (a *analyzer) analyzeGraph(graph *jobgraph.Graph) {
+	outputs := make(jobgraph.Outputs[Label])
+	for _, name := range graph.TopologicalOrder() {
+		node := graph.Nodes[name]
+		st := a.analyzeJob(name, node.Job, outputs.Needs(node))
+		if len(node.Dependents) != 0 {
+			for key, value := range node.Job.Outputs {
+				if label := evalText(value, st, ""); label.Tainted() {
+					outputs.Set(name, key, label)
+				}
+			}
+		}
+	}
+	// Invalid cycles cannot carry outputs. Preserve independent local checks.
+	for _, name := range graph.Cyclic() {
+		a.analyzeJob(name, graph.Nodes[name].Job, nil)
+	}
+}
+
+func (a *analyzer) analyzeJob(jobName string, job parser.Job, needs jobgraph.Outputs[Label]) *store {
 	st := newStore()
 	seedEnv(st, a.workflow.Workflow.Env)
+	st.needs = needs
 	// Matrix before job env: env values commonly interpolate matrix keys.
 	a.seedMatrix(job, st)
 	seedEnv(st, job.Env)
 
-	// shortcut: only steps inside one job are followed. needs.<job>.outputs and
-	// job-level outputs are not modeled, so cross-job flows are missed.
 	for i := range job.Steps {
 		a.analyzeStep(jobName, i, &job.Steps[i], st)
 	}
+	return st
 }
 
 // seedEnv adds env assignments in sorted order so a value that references an
@@ -87,7 +108,7 @@ func (a *analyzer) analyzeJob(jobName string, job parser.Job) {
 // stored: only taint (and the absence of it) propagates to later steps.
 func seedEnv(st *store, env map[string]string) {
 	for _, name := range sortedKeys(env) {
-		label := evalText(env[name], st, nil) &^ Safe
+		label := evalText(env[name], st, "") &^ Safe
 		st.set("env."+name, label)
 	}
 }
@@ -131,7 +152,7 @@ func (a *analyzer) seedMatrix(job parser.Job, st *store) {
 func evalValue(value interface{}, st *store) Label {
 	switch v := value.(type) {
 	case string:
-		return evalText(v, st, nil)
+		return evalText(v, st, "")
 	case []interface{}:
 		var label Label
 		for _, item := range v {
@@ -154,26 +175,44 @@ func (a *analyzer) analyzeStep(jobName string, index int, step *parser.Step, st 
 	if stepName == "" {
 		stepName = fmt.Sprintf("Step %d", index+1)
 	}
-	guarded := guardedReferences(step.If)
+	guarded := jobgraph.GuardedReference(step.If)
+	if step.EnvExpression != "" {
+		path := fmt.Sprintf("jobs.%s.steps[%d].env", jobName, index)
+		a.analyzeValue(path, step.EnvExpression, RuleContextToEnv, jobName, stepName, st, guarded)
+	}
+	if step.WithExpression != "" {
+		path := fmt.Sprintf("jobs.%s.steps[%d].with", jobName, index)
+		a.analyzeValue(path, step.WithExpression, RuleContextToWith, jobName, stepName, st, guarded)
+	}
 
-	// env is evaluated before run so the script sees this step's variables. It
-	// is also a sink in its own right.
-	pending := make(map[string]Label, len(step.Env))
-	var envTaint Label
+	// Evaluate sibling assignments against the outer scope. A step-local
+	// override must not clear (or taint) the next step's environment.
+	overrides := make(map[string]Label, len(step.Env))
 	for _, name := range sortedKeys(step.Env) {
-		path := fmt.Sprintf("jobs.%s.steps[%d].env.%s", jobName, index, name)
-		label := a.analyzeValue(path, step.Env[name], RuleContextToEnv, jobName, stepName, st, guarded)
-		envTaint = join(envTaint, label)
-		pending["env."+name] = label &^ Safe
+		var label Label
+		switch name {
+		case "BASH_ENV", "LD_PRELOAD", "NODE_OPTIONS", "PYTHONPATH", "PATH":
+			path := fmt.Sprintf("jobs.%s.steps[%d].env.%s", jobName, index, name)
+			label = a.analyzeValue(path, step.Env[name], RuleContextToEnv, jobName, stepName, st, guarded)
+		default:
+			label = evalText(step.Env[name], st, guarded)
+		}
+		if label.Tainted() {
+			label |= Env
+		}
+		overrides["env."+strings.ToLower(name)] = label &^ Safe
 	}
-	for name, label := range pending {
-		st.set(name, label)
+	for key, label := range overrides {
+		overrides[key] = st.get(key)
+		st.set(key, label)
 	}
 
-	var runTaint Label
 	if step.Run != "" {
 		path := fmt.Sprintf("jobs.%s.steps[%d].run", jobName, index)
-		runTaint = a.analyzeValue(path, step.Run, RuleContextToRun, jobName, stepName, st, guarded)
+		label := a.analyzeValue(path, step.Run, RuleContextToRun, jobName, stepName, st, guarded)
+		if len(st.segments) != 0 || label.Tainted() && step.ID != "" {
+			a.checkShellUses(path, step, jobName, stepName, st, guarded)
+		}
 	}
 
 	for _, name := range sortedKeys(step.With) {
@@ -185,34 +224,31 @@ func (a *analyzer) analyzeStep(jobName string, index int, step *parser.Step, st 
 		a.analyzeValue(path, value, RuleContextToWith, jobName, stepName, st, guarded)
 	}
 
-	// A step's outputs are attributed to the step as a whole.
-	//
-	// shortcut: which output name a tainted script writes is only known at
-	// runtime, so every output of a tainted step is considered tainted at
-	// lookup time instead of parsing $GITHUB_OUTPUT writes.
-	if step.ID != "" && (runTaint.Tainted() || envTaint.Tainted()) {
-		st.set("steps."+step.ID+".outputs.*", join(runTaint, envTaint)&^Safe)
+	for key, label := range overrides {
+		st.set(key, label)
 	}
 }
 
 // analyzeValue evaluates every expression in text, records a finding for each
 // tainted one and returns the union of their labels.
-func (a *analyzer) analyzeValue(path, text, ruleID, jobName, stepName string, st *store, guarded map[string]bool) Label {
+func (a *analyzer) analyzeValue(path, text, ruleID, jobName, stepName string, st *store, guarded string) Label {
 	if !strings.Contains(text, "${{") {
 		return 0
 	}
-	exprs := expressions(text)
-	if len(exprs) == 0 {
-		return 0
-	}
-	locations := a.locator.expressions(path)
-
+	var locations []sourceExpr
 	var total Label
-	for i, expr := range exprs {
+	for i, span := range jobgraph.ExpressionSpans(text) {
+		expr := text[span[0]:span[1]]
 		label := evalExpression(expr, st, guarded)
 		total = join(total, label)
 		if !label.Tainted() {
 			continue
+		}
+		if locations == nil {
+			if a.locator == nil {
+				a.locator = newLocator(a.workflow.Content)
+			}
+			locations = a.locator.expressions(path)
 		}
 		var loc sourceExpr
 		if i < len(locations) {

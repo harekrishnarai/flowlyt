@@ -17,6 +17,7 @@ limitations under the License.
 package linenum
 
 import (
+	"hash/maphash"
 	"regexp"
 	"sort"
 	"strings"
@@ -83,7 +84,7 @@ func (c *MapperCache) Get(content []byte) *LineMapper {
 		return lm
 	}
 
-	key := hashBytes(content)
+	key := maphash.Bytes(mapperSeed, content)
 
 	c.mu.RLock()
 	cached, ok := c.entries[key]
@@ -140,22 +141,7 @@ func NewLineMapper(content []byte) *LineMapper {
 	return defaultCache.Get(content)
 }
 
-// hashBytes computes an FNV-1a 64-bit hash of content.
-//
-// This is a cache key only, never a security boundary: collisions are resolved
-// by comparing the content itself.
-func hashBytes(content []byte) uint64 {
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
-	h := uint64(offset64)
-	for _, b := range content {
-		h ^= uint64(b)
-		h *= prime64
-	}
-	return h
-}
+var mapperSeed = maphash.MakeSeed()
 
 // NewLineMapperFromString creates a new line mapper from string content
 func NewLineMapperFromString(content string) *LineMapper {
@@ -245,7 +231,9 @@ func (lm *LineMapper) findByKeyValuePair(pattern FindPattern) *LineResult {
 	// Try different YAML formatting patterns
 	searchPatterns := []string{
 		pattern.Key + ": " + pattern.Value,
-		pattern.Key + ": '" + pattern.Value + "'",
+		// YAML doubles apostrophes in single-quoted scalars. Searching the
+		// decoded value misses the line and triggers a whole-file fuzzy scan.
+		pattern.Key + ": '" + strings.ReplaceAll(pattern.Value, "'", "''") + "'",
 		pattern.Key + ": \"" + pattern.Value + "\"",
 		pattern.Key + ":" + pattern.Value,
 		pattern.Key + ": |", // Multi-line string indicator

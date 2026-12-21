@@ -119,93 +119,80 @@ func checkBase64DecodeExecution(workflow parser.WorkflowFile) []Finding {
 	return findings
 }
 
-// checkDataExfiltration checks for potential data exfiltration commands
+// Every alternative must require one of the associated lowercase literals.
+var exfilPatterns = []anchoredPattern{
+	{regexp.MustCompile(`(?i)(ngrok|serveo|pagekite|localtunnel|expose|cloudflared)\b`),
+		[]string{"ngrok", "serveo", "pagekite", "localtunnel", "expose", "cloudflared"}},
+	{regexp.MustCompile(`(?i)(^|[;&|]\s*)(lt\s+--port|bore\s+local)\b`),
+		[]string{"--port", "bore"}},
+	{regexp.MustCompile(`(?i)\|\s*(xxd|hexdump|base32|jq\s+-sRr\s+@uri)\b[^|]*\|\s*(curl|wget|nc)\b`),
+		[]string{"xxd", "hexdump", "base32", "@uri"}},
+	{regexp.MustCompile(`(?i)(webhook|paste|bin|dump|collect|exfil|c2|attacker|command)\.(com|net|org|io|me)`),
+		[]string{"webhook.", "paste.", "bin.", "dump.", "collect.", "exfil.", "c2.", "attacker.", "command."}},
+	// Search command text, not URL authorization: hosts may occur anywhere.
+	{regexp.MustCompile(`(?i)(webhook\.site|requestbin\.com|pipedream\.net|hookbin\.com|beeceptor\.com)`),
+		[]string{"webhook.site", "requestbin.com", "pipedream.net", "hookbin.com", "beeceptor.com"}},
+	{regexp.MustCompile(`(?i)curl\s+.*\-d.*(\$(?:{[A-Za-z0-9_]+}|\([A-Za-z0-9_]+\)|[A-Za-z0-9_]+)|secrets\.|env\.)`),
+		[]string{"curl"}},
+	{regexp.MustCompile(`(?i)(env|printenv|set|secrets).*(\||>).*curl`),
+		[]string{"curl"}},
+	{regexp.MustCompile(`(?i)(echo|\$\{\{).*secrets.*>.*(\.txt|\.json)`),
+		[]string{"secrets"}},
+	{regexp.MustCompile(`(?i)(curl|wget|nc)\s+.*\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}(:[0-9]{2,5})?\b`),
+		[]string{"curl", "wget", "nc"}},
+	{regexp.MustCompile(`(?i)(dig|nslookup|host)\s+.*(\$(?:{[A-Za-z0-9_]+}|\([A-Za-z0-9_]+\)|[A-Za-z0-9_]+)|secrets\.|env\.)`),
+		[]string{"dig", "nslookup", "host"}},
+	{regexp.MustCompile(`(?i)(\$GITHUB_TOKEN|\$\{\{ *secrets\.GITHUB_TOKEN *\}\}|\$\{\{ *secrets\.[^\}]+ *\}\}).*\|\s*(curl|wget|nc|bash)`),
+		[]string{"github_token", "secrets."}},
+	{regexp.MustCompile(`(?i)(cat|type|head|tail)\s+.*\.(npmrc|env|config|secret|token|key|pem|p12|pfx).*\|\s*(curl|wget|nc)`),
+		[]string{"|"}},
+	{regexp.MustCompile(`(?i)(bash|sh|cmd|powershell).*\.(sh|ps1|bat|cmd).*(\$(?:{[A-Za-z0-9_]+}|\([A-Za-z0-9_]+\)|[A-Za-z0-9_]+)|secrets\.|env\.)`),
+		[]string{".sh", ".ps1", ".bat", ".cmd"}},
+	{regexp.MustCompile(`(?i)base64.*\|\s*curl`), []string{"base64"}},
+	{regexp.MustCompile(`(?i)(bash -i >& |nc -e |python -c ['"]import socket,subprocess,os)`),
+		[]string{"bash -i", "nc -e", "import socket"}},
+}
+
+func hasExfiltration(text string) bool {
+	if text == "" {
+		return false
+	}
+	lower := strings.ToLower(text)
+	// Long s and Kelvin sign also fold to ASCII in case-insensitive RE2.
+	unicodeFold := strings.ContainsAny(text, "ſK")
+	for _, pattern := range exfilPatterns {
+		if (unicodeFold || pattern.mayMatch(lower)) && pattern.re.MatchString(text) {
+			return true
+		}
+	}
+	return false
+}
+
 func checkDataExfiltration(workflow parser.WorkflowFile) []Finding {
 	var findings []Finding
-
-	// Common C2 and exfiltration patterns
-	exfilPatterns := []*regexp.Regexp{
-		// Ngrok and other tunneling services
-		regexp.MustCompile(`(?i)(ngrok|serveo|pagekite|localtunnel|expose|cloudflared)\b`),
-
-		// Tunneling tools invoked by a name that does not contain the service
-		// name, which the pattern above cannot match: `lt --port 8000`
-		// (localtunnel's CLI alias) and `bore local 8080`.
-		regexp.MustCompile(`(?i)(^|[;&|]\s*)(lt\s+--port|bore\s+local)\b`),
-
-		// Data re-encoded and piped straight to the network. Base64 is covered
-		// by the secrets-to-curl pattern below; these cover the hex and
-		// URL-encoding variants used to evade content inspection.
-		regexp.MustCompile(`(?i)\|\s*(xxd|hexdump|base32|jq\s+-sRr\s+@uri)\b[^|]*\|\s*(curl|wget|nc)\b`),
-
-		// Suspicious URL patterns with potential webhook/dump sites
-		regexp.MustCompile(`(?i)(webhook|paste|bin|dump|collect|exfil|c2|attacker|command)\.(com|net|org|io|me)`),
-
-		// Specific known exfiltration services
-		// Intentionally unanchored: this searches command text for a known
-		// exfiltration endpoint, so it must match wherever the host appears.
-		// The unanchored-URL warning static analysis raises applies to patterns
-		// used to authorize a URL, which this is not.
-		regexp.MustCompile(`(?i)(webhook\.site|requestbin\.com|pipedream\.net|hookbin\.com|beeceptor\.com)`),
-
-		// Suspicious POST operations, especially with secret/token/env content
-		regexp.MustCompile(`(?i)curl\s+.*\-d.*(\$(?:{[A-Za-z0-9_]+}|\([A-Za-z0-9_]+\)|[A-Za-z0-9_]+)|secrets\.|env\.)`),
-
-		// Commands piping env/secrets to external services
-		regexp.MustCompile(`(?i)(env|printenv|set|secrets).*(\||>).*curl`),
-
-		// Commands writing secrets to files and sending them
-		regexp.MustCompile(`(?i)(echo|\$\{\{).*secrets.*>.*(\.txt|\.json)`),
-
-		// Direct IP addresses, especially with unusual ports
-		regexp.MustCompile(`(?i)(curl|wget|nc)\s+.*\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}(:[0-9]{2,5})?\b`),
-
-		// DNS/domain exfiltration techniques
-		regexp.MustCompile(`(?i)(dig|nslookup|host)\s+.*(\$(?:{[A-Za-z0-9_]+}|\([A-Za-z0-9_]+\)|[A-Za-z0-9_]+)|secrets\.|env\.)`),
-
-		// GitHub tokens or env vars being passed to scripts or commands
-		regexp.MustCompile(`(?i)(\$GITHUB_TOKEN|\$\{\{ *secrets\.GITHUB_TOKEN *\}\}|\$\{\{ *secrets\.[^\}]+ *\}\}).*\|\s*(curl|wget|nc|bash)`),
-
-		// Commands reading sensitive files and sending data
-		regexp.MustCompile(`(?i)(cat|type|head|tail)\s+.*\.(npmrc|env|config|secret|token|key|pem|p12|pfx).*\|\s*(curl|wget|nc)`),
-
-		// Script execution with environment access
-		regexp.MustCompile(`(?i)(bash|sh|cmd|powershell).*\.(sh|ps1|bat|cmd).*(\$(?:{[A-Za-z0-9_]+}|\([A-Za-z0-9_]+\)|[A-Za-z0-9_]+)|secrets\.|env\.)`),
-
-		// Base64 encoding with curl
-		regexp.MustCompile(`(?i)base64.*\|\s*curl`),
-
-		// Reverse shells
-		regexp.MustCompile(`(?i)(bash -i >& |nc -e |python -c ['"]import socket,subprocess,os)`),
-	}
-
 	for jobName, job := range workflow.Workflow.Jobs {
 		for _, step := range job.Steps {
 			if step.Run == "" {
 				continue
 			}
 
-			// Process run commands
-			for _, pattern := range exfilPatterns {
-				if pattern.MatchString(step.Run) {
-					// Find the line number by searching for the step in the content
-					lineNumber := findLineNumberWithMapper(workflow, step.Name, step.Run)
+			if hasExfiltration(step.Run) {
+				// Find the line number by searching for the step in the content
+				lineNumber := findLineNumberWithMapper(workflow, step.Name, step.Run)
 
-					findings = append(findings, Finding{
-						RuleID:      "MALICIOUS_DATA_EXFILTRATION",
-						RuleName:    "Suspicious Data Exfiltration",
-						Description: "Command potentially exfiltrates secrets or sensitive data to external servers",
-						Severity:    Critical,
-						Category:    MaliciousPattern,
-						FilePath:    workflow.Path,
-						JobName:     jobName,
-						StepName:    step.Name,
-						Evidence:    step.Run,
-						LineNumber:  lineNumber,
-						Remediation: "Review and remove suspicious commands that may send sensitive data to external locations",
-					})
-					break // Only report once per step for this rule
-				}
+				findings = append(findings, Finding{
+					RuleID:      "MALICIOUS_DATA_EXFILTRATION",
+					RuleName:    "Suspicious Data Exfiltration",
+					Description: "Command potentially exfiltrates secrets or sensitive data to external servers",
+					Severity:    Critical,
+					Category:    MaliciousPattern,
+					FilePath:    workflow.Path,
+					JobName:     jobName,
+					StepName:    step.Name,
+					Evidence:    step.Run,
+					LineNumber:  lineNumber,
+					Remediation: "Review and remove suspicious commands that may send sensitive data to external locations",
+				})
 			}
 		}
 
@@ -213,25 +200,22 @@ func checkDataExfiltration(workflow parser.WorkflowFile) []Finding {
 		if job.Env != nil {
 			// job.Env is already map[string]string, so we can directly iterate
 			for key, value := range job.Env {
-				for _, pattern := range exfilPatterns {
-					if pattern.MatchString(value) {
-						// Find the line number for this environment variable
-						lineNumber := findLineNumberWithMapper(workflow, key+":", value)
+				if hasExfiltration(value) {
+					// Find the line number for this environment variable
+					lineNumber := findLineNumberWithMapper(workflow, key+":", value)
 
-						findings = append(findings, Finding{
-							RuleID:      "MALICIOUS_DATA_EXFILTRATION",
-							RuleName:    "Suspicious Data Exfiltration in Environment Variable",
-							Description: "Environment variable contains suspicious exfiltration pattern",
-							Severity:    Critical,
-							Category:    MaliciousPattern,
-							FilePath:    workflow.Path,
-							JobName:     jobName,
-							Evidence:    key + ": " + value,
-							LineNumber:  lineNumber,
-							Remediation: "Review and remove suspicious environment variable values",
-						})
-						break
-					}
+					findings = append(findings, Finding{
+						RuleID:      "MALICIOUS_DATA_EXFILTRATION",
+						RuleName:    "Suspicious Data Exfiltration in Environment Variable",
+						Description: "Environment variable contains suspicious exfiltration pattern",
+						Severity:    Critical,
+						Category:    MaliciousPattern,
+						FilePath:    workflow.Path,
+						JobName:     jobName,
+						Evidence:    key + ": " + value,
+						LineNumber:  lineNumber,
+						Remediation: "Review and remove suspicious environment variable values",
+					})
 				}
 			}
 		}
@@ -241,24 +225,21 @@ func checkDataExfiltration(workflow parser.WorkflowFile) []Finding {
 	if workflow.Workflow.Env != nil {
 		// workflow.Workflow.Env is already map[string]string, so we can directly iterate
 		for key, value := range workflow.Workflow.Env {
-			for _, pattern := range exfilPatterns {
-				if pattern.MatchString(value) {
-					// Find the line number for this environment variable
-					lineNumber := findLineNumberWithMapper(workflow, key+":", value)
+			if hasExfiltration(value) {
+				// Find the line number for this environment variable
+				lineNumber := findLineNumberWithMapper(workflow, key+":", value)
 
-					findings = append(findings, Finding{
-						RuleID:      "MALICIOUS_DATA_EXFILTRATION",
-						RuleName:    "Suspicious Data Exfiltration in Workflow Environment",
-						Description: "Workflow environment variable contains suspicious exfiltration pattern",
-						Severity:    Critical,
-						Category:    MaliciousPattern,
-						FilePath:    workflow.Path,
-						Evidence:    key + ": " + value,
-						LineNumber:  lineNumber,
-						Remediation: "Review and remove suspicious environment variable values",
-					})
-					break
-				}
+				findings = append(findings, Finding{
+					RuleID:      "MALICIOUS_DATA_EXFILTRATION",
+					RuleName:    "Suspicious Data Exfiltration in Workflow Environment",
+					Description: "Workflow environment variable contains suspicious exfiltration pattern",
+					Severity:    Critical,
+					Category:    MaliciousPattern,
+					FilePath:    workflow.Path,
+					Evidence:    key + ": " + value,
+					LineNumber:  lineNumber,
+					Remediation: "Review and remove suspicious environment variable values",
+				})
 			}
 		}
 	}

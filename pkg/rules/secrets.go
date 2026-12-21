@@ -38,7 +38,7 @@ func checkHardcodedSecrets(workflow parser.WorkflowFile) []Finding {
 // every call, which made this rule the single most expensive check in a scan:
 // twenty-two patterns recompiled per workflow, several of them case-insensitive
 // and backtracking-prone.
-// secretPattern pairs a credential signature with the literals that must be
+// anchoredPattern pairs a credential signature with the literals that must be
 // present for it to have any chance of matching.
 //
 // anchors are lowercase substrings, at least one of which the (lowercased)
@@ -49,12 +49,12 @@ func checkHardcodedSecrets(workflow parser.WorkflowFile) []Finding {
 // case-insensitive, backtracking-prone patterns at all.
 //
 // An empty anchors list means the pattern must always run.
-type secretPattern struct {
+type anchoredPattern struct {
 	re      *regexp.Regexp
 	anchors []string
 }
 
-var hardcodedSecretPatterns = []secretPattern{
+var hardcodedSecretPatterns = []anchoredPattern{
 	// API Keys and Generic Secrets
 	{regexp.MustCompile(`(?i)(api[_-]?key|apikey|secret|token|password|pwd|credential|auth[_-]?key)s?\s*[:=]\s*['"]([^'"{}\s]{8,})['"]`),
 		[]string{"apikey", "api_key", "api-key", "secret", "token", "password", "pwd", "credential", "authkey", "auth_key", "auth-key"}},
@@ -159,7 +159,7 @@ func buildSecretAnchorIndex() (*matcher.Matcher, [][]int) {
 //
 // Retained as the reference definition of the anchor semantics; the scan path
 // uses the shared automaton, and a test asserts the two agree.
-func (sp secretPattern) mayMatch(lowerContent string) bool {
+func (sp anchoredPattern) mayMatch(lowerContent string) bool {
 	if len(sp.anchors) == 0 {
 		return true
 	}
@@ -171,6 +171,35 @@ func (sp secretPattern) mayMatch(lowerContent string) bool {
 	return false
 }
 
+// Every assignment signature has an unquoted key followed by a separator
+// and a quoted, whitespace-free value. Locate those spans once instead of
+// running each case-insensitive key regex across the entire file.
+var quotedAssignment = regexp.MustCompile(`[:=]\s*['"][^'"{}\s]{8,}['"]`)
+
+func assignmentSpans(text string) [][]int {
+	spans := quotedAssignment.FindAllStringIndex(text, -1)
+	for _, span := range spans {
+		before := strings.TrimRight(text[:span[0]], " \t\r\n\f")
+		span[0] = strings.LastIndexAny(before, " \t\r\n\f:='\"") + 1
+	}
+	return spans
+}
+
+func (sp anchoredPattern) matches(content string, assignments [][]int) [][]int {
+	if !strings.Contains(sp.re.String(), `[:=]\s*['"]`) {
+		return sp.re.FindAllStringIndex(content, -1)
+	}
+	var matches [][]int
+	for _, span := range assignments {
+		if match := sp.re.FindStringIndex(content[span[0]:span[1]]); match != nil {
+			match[0] += span[0]
+			match[1] += span[0]
+			matches = append(matches, match)
+		}
+	}
+	return matches
+}
+
 func checkHardcodedSecretsWithConfig(workflow parser.WorkflowFile, config interface{}) []Finding {
 	var findings []Finding
 
@@ -180,24 +209,24 @@ func checkHardcodedSecretsWithConfig(workflow parser.WorkflowFile, config interf
 
 	// Preprocess content to handle comments in GitHub Actions workflows
 	lines := strings.Split(content, "\n")
-	processedLines := make([]string, len(lines))
-
-	// Process each line to handle comments
 	for i, line := range lines {
-		// Check if this line has a comment
-		if commentStart := strings.Index(line, "#"); commentStart >= 0 {
-			// Keep everything before the comment but remove the comment part
-			processedLines[i] = line[:commentStart]
-		} else {
-			processedLines[i] = line
+		// A hash inside a token is not a YAML comment.
+		for j := strings.IndexByte(line, '#'); j >= 0; {
+			if j == 0 || line[j-1] == ' ' || line[j-1] == '\t' {
+				lines[i] = line[:j]
+				break
+			}
+			next := strings.IndexByte(line[j+1:], '#')
+			if next < 0 {
+				break
+			}
+			j += next + 1
 		}
 	}
+	content = strings.Join(lines, "\n")
 
-	// Join the processed content back together
-	content = strings.Join(processedLines, "\n")
-
-	// Built once for the preprocessed content and reused for every match.
-	secretLineMapper := linenum.NewLineMapperFromString(content)
+	var secretLineMapper *linenum.LineMapper
+	assignments := assignmentSpans(content)
 
 	// Track found secrets to avoid duplicates
 	foundSecrets := make(map[string]bool)
@@ -205,12 +234,13 @@ func checkHardcodedSecretsWithConfig(workflow parser.WorkflowFile, config interf
 	// One pass determines which anchor literals occur anywhere in the content;
 	// each pattern then just tests membership.
 	anchorHits := secretAnchorMatcher.Scan(strings.ToLower(content))
+	unicodeFold := strings.ContainsAny(content, "ſK")
 
 	for patternIdx, pattern := range secretPatterns {
-		if len(pattern.anchors) > 0 && !anchorHits.HasAny(secretAnchorIDs[patternIdx]) {
+		if !unicodeFold && len(pattern.anchors) > 0 && !anchorHits.HasAny(secretAnchorIDs[patternIdx]) {
 			continue
 		}
-		matches := pattern.re.FindAllStringSubmatchIndex(content, -1)
+		matches := pattern.matches(content, assignments)
 		for _, match := range matches {
 			matchStr := content[match[0]:match[1]]
 
@@ -233,6 +263,9 @@ func checkHardcodedSecretsWithConfig(workflow parser.WorkflowFile, config interf
 			// newlines from the start of the file instead would be O(offset)
 			// for every match, making the whole rule quadratic on files with
 			// many matches.
+			if secretLineMapper == nil {
+				secretLineMapper = linenum.NewLineMapperFromString(content)
+			}
 			lineNumber := secretLineMapper.CharToLine(match[0])
 			if lineNumber == 0 {
 				lineNumber = 1
@@ -399,45 +432,6 @@ func looksLikeDocumentationPath(path string) bool {
 		strings.Contains(lower, "/samples/") ||
 		strings.Contains(lower, "/test/") ||
 		strings.Contains(lower, "/tests/")
-}
-
-var (
-	semverReferencePattern    = regexp.MustCompile(`^v?\d+(\.\d+){0,2}$`)
-	trustedActionOrgPrefixes  = []string{"actions/", "github/", "microsoft/", "azure/", "google/", "hashicorp/", "aws-actions/"}
-	dockerTrustedPrefix       = "docker://"
-	trustedCompositeIndicator = "/.github/"
-)
-
-func isTrustedSemverReference(uses string) bool {
-	lower := strings.ToLower(uses)
-
-	if strings.HasPrefix(lower, dockerTrustedPrefix) {
-		// docker image versions are typically handled separately
-		return false
-	}
-
-	parts := strings.Split(lower, "@")
-	if len(parts) != 2 {
-		return false
-	}
-
-	ref := parts[1]
-	if !semverReferencePattern.MatchString(ref) {
-		return false
-	}
-
-	// Skip composite repositories that live within .github directories (usually internal)
-	if strings.Contains(parts[0], trustedCompositeIndicator) {
-		return true
-	}
-
-	for _, prefix := range trustedActionOrgPrefixes {
-		if strings.HasPrefix(parts[0], prefix) {
-			return true
-		}
-	}
-
-	return false
 }
 
 // isGenericPattern checks if a regex pattern is generic (high-entropy based)
@@ -910,7 +904,7 @@ func hasUntrustedTrigger(workflow parser.WorkflowFile) bool {
 	untrusted := map[string]bool{
 		"pull_request_target": true,
 		"issue_comment":       true,
-		"workflow_run":        true,
+		eventWorkflowRun:      true,
 	}
 	for _, trigger := range extractTriggerNames(workflow.Workflow.On) {
 		if untrusted[trigger] {
