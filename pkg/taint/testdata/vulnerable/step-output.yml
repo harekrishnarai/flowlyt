@@ -1,0 +1,11 @@
+name: step output
+on: pull_request
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: produce
+        id: produce
+        run: echo "title=${{ github.event.pull_request.title }}" >> "$GITHUB_OUTPUT"
+      - name: consume
+        run: echo "${{ steps.produce.outputs.title }}"

@@ -1,0 +1,9 @@
+name: if guard
+on: pull_request
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: guarded
+        if: github.event.pull_request.title == 'release'
+        run: echo "${{ github.event.pull_request.title }}"

@@ -1,0 +1,8 @@
+name: tojson
+on: pull_request
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: sanitized
+        run: echo "${{ toJSON(github.event.pull_request.title) }}"

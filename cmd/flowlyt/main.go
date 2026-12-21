@@ -48,6 +48,7 @@ import (
 	"github.com/harekrishnarai/flowlyt/v2/pkg/report"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/rules"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/suppress"
+	"github.com/harekrishnarai/flowlyt/v2/pkg/taint"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/terminal"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/validation"
 )
@@ -1404,6 +1405,16 @@ func scan(c *cli.Context, outputFormat, outputFile string) error {
 	allFindings, err = runAnalysis(c, workflowFiles, standardRules, policyEngine, cfg, repoURL)
 	if err != nil {
 		return err
+	}
+
+	// Taint analysis is GitHub Actions specific: GitLab pipelines have a
+	// different job model and no steps[].run to taint. Its findings use the
+	// shared Finding model, so they merge here and pass through the same
+	// suppression, baseline and reporting stages below. Findings already
+	// covered by the pattern-based injection rule are dropped.
+	if platform == constants.PlatformGitHub {
+		taintFindings := taint.Dedupe(taint.AnalyzeAll(workflowFiles), allFindings)
+		allFindings = append(allFindings, filterFindingsByRuleToggle(taintFindings, cfg)...)
 	}
 
 	// Audit Dependabot configuration. This is a separate input type with its

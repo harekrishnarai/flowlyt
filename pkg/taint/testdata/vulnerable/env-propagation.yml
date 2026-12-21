@@ -1,0 +1,12 @@
+name: env propagation
+on: pull_request
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: export
+        env:
+          TITLE: ${{ github.event.issue.title }}
+        run: echo "exported"
+      - name: use
+        run: echo "${{ env.TITLE }}"
