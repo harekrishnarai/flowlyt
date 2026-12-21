@@ -102,6 +102,7 @@ rules:
     files:
       # - "test/**"
       - "tests/**"
+      - "**/testdata/**"
       - "examples/**"
       - "docs/**"
       # Markdown is deliberately not ignored: agent instruction files
