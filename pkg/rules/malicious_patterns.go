@@ -18,6 +18,7 @@ package rules
 
 import (
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -127,11 +128,6 @@ var exfilPatterns = []anchoredPattern{
 		[]string{"--port", "bore"}},
 	{regexp.MustCompile(`(?i)\|\s*(xxd|hexdump|base32|jq\s+-sRr\s+@uri)\b[^|]*\|\s*(curl|wget|nc)\b`),
 		[]string{"xxd", "hexdump", "base32", "@uri"}},
-	{regexp.MustCompile(`(?i)(webhook|paste|bin|dump|collect|exfil|c2|attacker|command)\.(com|net|org|io|me)`),
-		[]string{"webhook.", "paste.", "bin.", "dump.", "collect.", "exfil.", "c2.", "attacker.", "command."}},
-	// Search command text, not URL authorization: hosts may occur anywhere.
-	{regexp.MustCompile(`(?i)(webhook\.site|requestbin\.com|pipedream\.net|hookbin\.com|beeceptor\.com)`),
-		[]string{"webhook.site", "requestbin.com", "pipedream.net", "hookbin.com", "beeceptor.com"}},
 	{regexp.MustCompile(`(?i)curl\s+.*\-d.*(\$(?:{[A-Za-z0-9_]+}|\([A-Za-z0-9_]+\)|[A-Za-z0-9_]+)|secrets\.|env\.)`),
 		[]string{"curl"}},
 	{regexp.MustCompile(`(?i)(env|printenv|set|secrets).*(\||>).*curl`),
@@ -153,6 +149,31 @@ var exfilPatterns = []anchoredPattern{
 		[]string{"bash -i", "nc -e", "import socket"}},
 }
 
+var exfilHost = anchoredPattern{
+	regexp.MustCompile(`(?i)^(?:[a-z0-9_-]+\.)*(?:(?:webhook|paste|bin|dump|collect|exfil|c2|attacker|command)\.(?:com|net|org|io|me)|webhook\.site|requestbin\.com|pipedream\.net|hookbin\.com|beeceptor\.com)\.?$`),
+	[]string{"webhook.", "paste.", "bin.", "dump.", "collect.", "exfil.", "c2.", "attacker.", "command.",
+		"requestbin.com", "pipedream.net", "hookbin.com", "beeceptor.com"},
+}
+
+// Match the destination, not an unrelated URL's path, userinfo or query.
+func hasExfilHost(text string) bool {
+	for token := range strings.FieldsFuncSeq(text, func(r rune) bool {
+		return strings.ContainsRune(" \t\r\n\"'`;()<>|", r)
+	}) {
+		if key, value, ok := strings.Cut(token, "="); ok && !strings.ContainsAny(key, "/?") {
+			token = value
+		}
+		if !strings.Contains(token, "://") && !strings.HasPrefix(token, "//") {
+			token = "//" + token
+		}
+		target, err := url.Parse(token)
+		if err == nil && exfilHost.re.MatchString(target.Hostname()) {
+			return true
+		}
+	}
+	return false
+}
+
 func hasExfiltration(text string) bool {
 	if text == "" {
 		return false
@@ -160,6 +181,9 @@ func hasExfiltration(text string) bool {
 	lower := strings.ToLower(text)
 	// Long s and Kelvin sign also fold to ASCII in case-insensitive RE2.
 	unicodeFold := strings.ContainsAny(text, "ſK")
+	if (unicodeFold || exfilHost.mayMatch(lower)) && hasExfilHost(text) {
+		return true
+	}
 	for _, pattern := range exfilPatterns {
 		if (unicodeFold || pattern.mayMatch(lower)) && pattern.re.MatchString(text) {
 			return true
