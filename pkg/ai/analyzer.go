@@ -63,7 +63,8 @@ type Analyzer struct {
 	persistCache  map[string]*VerificationResult // fp -> result
 
 	// for progress / logging
-	provider Provider
+	provider   Provider
+	noProgress bool
 }
 
 // Options configures an Analyzer.
@@ -78,6 +79,8 @@ type Options struct {
 	// Contexts supplies workflow evidence for each finding. May be nil, in
 	// which case findings are sent without surrounding context.
 	Contexts *ContextProvider
+	// NoProgress disables the in-place progress line.
+	NoProgress bool
 }
 
 // DefaultWorkers is the batch concurrency used when none is configured.
@@ -105,6 +108,7 @@ func NewAnalyzerWithOptions(client Client, opts Options) *Analyzer {
 		totalTimeout:  opts.TotalTimeout,
 		workers:       opts.Workers,
 		contexts:      opts.Contexts,
+		noProgress:    opts.NoProgress,
 		cacheFilePath: cachePath,
 		persistCache:  make(map[string]*VerificationResult, 256),
 		provider:      client.GetProvider(),
@@ -218,9 +222,10 @@ func (a *Analyzer) AnalyzeFindings(ctx context.Context, findings []rules.Finding
 		workers = len(jobs)
 	}
 
-	// Progress is a single in-place line on an interactive terminal and nothing
-	// when output is piped. Findings themselves appear in the final report.
-	showProgress := terminal.Default().IsTTY()
+	// Progress is a single in-place line written to stderr, so it is only
+	// shown when stderr is an interactive terminal and --no-progress is unset.
+	// Findings themselves appear in the final report.
+	showProgress := !a.noProgress && terminal.IsTerminalWriter(os.Stderr)
 
 	// Provider APIs are network-bound, so batches are dispatched concurrently.
 	// They previously ran one after another, which meant a hundred findings
@@ -561,25 +566,34 @@ func PrintAISummary(term *terminal.Terminal, summary AISummary, provider Provide
 	if !term.IsTTY() {
 		return
 	}
+	for _, line := range formatAISummary(summary, provider, model) {
+		term.Printf("%s\n", line)
+	}
+}
+
+// formatAISummary renders the summary box. Widths are measured in terminal
+// cells rather than bytes, so a multi-byte provider or model name is neither
+// split mid-rune nor able to break the box borders.
+func formatAISummary(summary AISummary, provider Provider, model string) []string {
 	const w = 54
 	title := " AI Analysis Summary "
-	top := "┌─ " + title + strings.Repeat("─", w-4-len(title)) + "┐"
+	top := "┌─ " + title + strings.Repeat("─", max(0, w-4-terminal.DisplayWidth(title))) + "┐"
 	mid := func(content string) string {
 		inner := w - 2
-		if len(content) > inner {
-			content = content[:inner]
-		}
-		return "│" + content + strings.Repeat(" ", inner-len(content)) + "│"
+		content = terminal.TruncateDisplay(content, inner, "")
+		return "│" + content + strings.Repeat(" ", inner-terminal.DisplayWidth(content)) + "│"
 	}
 	bot := "└" + strings.Repeat("─", w-2) + "┘"
 
-	term.Printf("%s\n", top)
-	term.Printf("%s\n", mid(fmt.Sprintf("  %-20s %-6d  Skipped by filter  %-4d",
-		"Analyzed", summary.TotalAnalyzed, summary.SkippedByFilter)))
-	term.Printf("%s\n", mid(fmt.Sprintf("  %-20s %-6d  False pos          %-4d",
-		"True pos", summary.LikelyTruePositives, summary.LikelyFalsePositives)))
-	term.Printf("%s\n", mid(fmt.Sprintf("  %-20s %-6d  Low conf           %-4d",
-		"High conf", summary.HighConfidence, summary.LowConfidence)))
-	term.Printf("%s\n", mid(fmt.Sprintf("  Provider  %s · %s", provider, model)))
-	term.Printf("%s\n", bot)
+	return []string{
+		top,
+		mid(fmt.Sprintf("  %-20s %-6d  Skipped by filter  %-4d",
+			"Analyzed", summary.TotalAnalyzed, summary.SkippedByFilter)),
+		mid(fmt.Sprintf("  %-20s %-6d  False pos          %-4d",
+			"True pos", summary.LikelyTruePositives, summary.LikelyFalsePositives)),
+		mid(fmt.Sprintf("  %-20s %-6d  Low conf           %-4d",
+			"High conf", summary.HighConfidence, summary.LowConfidence)),
+		mid(fmt.Sprintf("  Provider  %s · %s", provider, model)),
+		bot,
+	}
 }

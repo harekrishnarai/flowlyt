@@ -20,6 +20,7 @@ package mcp
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,23 +69,64 @@ func NewServer(in io.Reader, out io.Writer, version string) *Server {
 
 // Serve processes newline-delimited JSON-RPC messages until the input closes.
 func (s *Server) Serve() error {
-	scanner := bufio.NewScanner(s.in)
-	scanner.Buffer(make([]byte, 64*1024), maxMessageSize)
+	return s.ServeContext(context.Background())
+}
 
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+// ServeContext is Serve with cancellation. It returns ctx.Err() when ctx is
+// done, which lets a signal handler stop the server even while stdin stays
+// open (an MCP client may hold the pipe open indefinitely). The stdin reader
+// stays blocked in the background until the process exits; that is expected,
+// since a read from an open pipe cannot be canceled.
+func (s *Server) ServeContext(ctx context.Context) error {
+	type readResult struct {
+		line []byte
+		err  error
+	}
+	lines := make(chan readResult)
+	go func() {
+		scanner := bufio.NewScanner(s.in)
+		scanner.Buffer(make([]byte, 64*1024), maxMessageSize)
+		for scanner.Scan() {
+			line := []byte(strings.TrimSpace(scanner.Text()))
+			select {
+			case lines <- readResult{line: line}:
+			case <-ctx.Done():
+				return
+			}
 		}
-		s.handleLine([]byte(line))
-		if s.writeErr != nil {
-			// The client closed the stream; there is nobody left to answer.
-			return s.writeErr
+		err := scanner.Err()
+		if err == nil {
+			err = io.EOF
+		}
+		select {
+		case lines <- readResult{err: err}:
+		case <-ctx.Done():
+		}
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case result := <-lines:
+			if result.err != nil {
+				return s.handleReadError(result.err)
+			}
+			if len(result.line) == 0 {
+				continue
+			}
+			s.handleLine(result.line)
+			if s.writeErr != nil {
+				// The client closed the stream; there is nobody left to answer.
+				return s.writeErr
+			}
 		}
 	}
+}
 
-	err := scanner.Err()
-	if err == nil {
+// handleReadError converts a scanner failure into the server's exit behavior.
+func (s *Server) handleReadError(err error) error {
+	if err == nil || errors.Is(err, io.EOF) {
 		return nil
 	}
 	if errors.Is(err, bufio.ErrTooLong) {
@@ -479,7 +521,11 @@ func scanRepoTool(args json.RawMessage) toolResult {
 		return errorResult(err.Error())
 	}
 	if len(agentFiles) > 0 {
-		findings = append(findings, executeAgentConfigRules(agentFiles)...)
+		agentFindings, agentRuleErr := executeAgentConfigRules(agentFiles)
+		if agentRuleErr != nil {
+			return errorResult(agentRuleErr.Error())
+		}
+		findings = append(findings, agentFindings...)
 		findings = report.DeduplicateFindings(findings)
 		findings = report.SortFindingsBySeverity(findings)
 	}
@@ -551,7 +597,11 @@ func executeRules(workflows []parser.WorkflowFile, platform string) ([]rules.Fin
 	engine := rules.NewRuleEngine(nil)
 	var findings []rules.Finding
 	for _, workflow := range workflows {
-		findings = append(findings, engine.ExecuteRules(workflow, allRules)...)
+		ruleFindings, err := engine.ExecuteRules(workflow, allRules)
+		if err != nil {
+			return nil, fmt.Errorf("failed to scan %s: %w", workflow.Path, err)
+		}
+		findings = append(findings, ruleFindings...)
 	}
 
 	findings = report.DeduplicateFindings(findings)
@@ -560,10 +610,10 @@ func executeRules(workflows []parser.WorkflowFile, platform string) ([]rules.Fin
 
 // executeAgentConfigRules audits AI agent and MCP configuration through the
 // same rule engine as workflows, restricted to the AI_AGENT rule subset.
-func executeAgentConfigRules(files []agentconfig.File) []rules.Finding {
+func executeAgentConfigRules(files []agentconfig.File) ([]rules.Finding, error) {
 	agentRules := rules.FilterRulesByCategory(rules.StandardRules(), rules.AIAgent)
 	if len(agentRules) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	engine := rules.NewRuleEngine(nil)
@@ -572,9 +622,13 @@ func executeAgentConfigRules(files []agentconfig.File) []rules.Finding {
 	var findings []rules.Finding
 	for _, file := range files {
 		workflow := parser.WorkflowFile{Path: file.Path, Name: file.Name, Content: file.Content}
-		findings = append(findings, engine.ExecuteRules(workflow, agentRules)...)
+		ruleFindings, err := engine.ExecuteRules(workflow, agentRules)
+		if err != nil {
+			return nil, fmt.Errorf("failed to scan %s: %w", file.Path, err)
+		}
+		findings = append(findings, ruleFindings...)
 	}
-	return findings
+	return findings, nil
 }
 
 func normalizePlatform(platform string) (string, error) {

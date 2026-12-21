@@ -61,6 +61,18 @@ func (re *RuleEngine) SetContextAware(enabled bool) {
 // work across goroutines. Below it, the scheduling overhead outweighs the gain.
 const parallelRuleThreshold = 8
 
+// RulePanicError reports a rule that panicked while evaluating a workflow.
+// Panics are recovered per rule, including inside worker goroutines, so one
+// buggy rule surfaces as an error instead of crashing the process.
+type RulePanicError struct {
+	RuleID string
+	Value  interface{}
+}
+
+func (e *RulePanicError) Error() string {
+	return fmt.Sprintf("rule %s panicked: %v", e.RuleID, e.Value)
+}
+
 // ExecuteRules runs rules against a workflow with configuration filtering.
 //
 // Rules are independent pure functions of the workflow, so they are evaluated
@@ -70,8 +82,9 @@ const parallelRuleThreshold = 8
 //
 // Results are collected into a slice indexed by rule position and flattened in
 // order, so the output is identical to sequential execution regardless of the
-// order in which rules happen to finish.
-func (re *RuleEngine) ExecuteRules(workflow parser.WorkflowFile, rules []Rule) []Finding {
+// order in which rules happen to finish. A panicking rule is reported as a
+// *RulePanicError.
+func (re *RuleEngine) ExecuteRules(workflow parser.WorkflowFile, rules []Rule) ([]Finding, error) {
 	// Analyze workflow context once for all rules
 	var ctx *context.WorkflowContext
 	if re.contextAware {
@@ -88,7 +101,7 @@ func (re *RuleEngine) ExecuteRules(workflow parser.WorkflowFile, rules []Rule) [
 		active = append(active, rule)
 	}
 	if len(active) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	perRule := make([][]Finding, len(active))
@@ -101,13 +114,21 @@ func (re *RuleEngine) ExecuteRules(workflow parser.WorkflowFile, rules []Rule) [
 
 	if workers <= 1 || len(active) < parallelRuleThreshold {
 		for i, rule := range active {
-			perRule[i] = re.runRule(rule, workflow, ctx, locations)
+			findings, err := re.runRuleSafely(rule, workflow, ctx, locations)
+			if err != nil {
+				return nil, err
+			}
+			perRule[i] = findings
 		}
 	} else {
-		var next atomic.Int64
-		var wg sync.WaitGroup
+		var (
+			next     atomic.Int64
+			wg       sync.WaitGroup
+			mu       sync.Mutex
+			firstErr error
+		)
 		wg.Add(workers)
-		for w := 0; w < workers; w++ {
+		for range workers {
 			go func() {
 				defer wg.Done()
 				for {
@@ -115,11 +136,23 @@ func (re *RuleEngine) ExecuteRules(workflow parser.WorkflowFile, rules []Rule) [
 					if i >= len(active) {
 						return
 					}
-					perRule[i] = re.runRule(active[i], workflow, ctx, locations)
+					findings, err := re.runRuleSafely(active[i], workflow, ctx, locations)
+					if err != nil {
+						mu.Lock()
+						if firstErr == nil {
+							firstErr = err
+						}
+						mu.Unlock()
+						continue
+					}
+					perRule[i] = findings
 				}
 			}()
 		}
 		wg.Wait()
+		if firstErr != nil {
+			return nil, firstErr
+		}
 	}
 
 	total := 0
@@ -131,7 +164,19 @@ func (re *RuleEngine) ExecuteRules(workflow parser.WorkflowFile, rules []Rule) [
 		allFindings = append(allFindings, f...)
 	}
 
-	return allFindings
+	return allFindings, nil
+}
+
+// runRuleSafely executes one rule, converting a panic into a *RulePanicError
+// so that a buggy rule cannot take down the process (or, in the MCP server, a
+// JSON-RPC session) from a worker goroutine.
+func (re *RuleEngine) runRuleSafely(rule Rule, workflow parser.WorkflowFile, ctx *context.WorkflowContext, locations *locationIndex) (findings []Finding, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = &RulePanicError{RuleID: rule.ID, Value: r}
+		}
+	}()
+	return re.runRule(rule, workflow, ctx, locations), nil
 }
 
 // runRule executes one rule and applies configuration filtering and

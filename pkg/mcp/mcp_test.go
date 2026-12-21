@@ -18,9 +18,13 @@ package mcp
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/harekrishnarai/flowlyt/v2/pkg/rules"
 )
@@ -70,6 +74,32 @@ func (w *panicOnceWriter) Write(p []byte) (int, error) {
 		panic("boom")
 	}
 	return w.buf.Write(p)
+}
+
+// ServeContext must observe cancellation even while stdin stays open: an MCP
+// client may hold the pipe open forever, and SIGINT/SIGTERM has to stop the
+// server anyway.
+func TestServeContextStopsWhenCanceled(t *testing.T) {
+	in, inWriter := io.Pipe()
+	defer inWriter.Close()
+	defer in.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- NewServer(in, io.Discard, "test").ServeContext(ctx)
+	}()
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("ServeContext() = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ServeContext did not return after cancellation")
+	}
 }
 
 func TestHandleLineRecoversFromPanic(t *testing.T) {

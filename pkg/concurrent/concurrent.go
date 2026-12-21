@@ -375,10 +375,13 @@ func (cp *ConcurrentProcessor) analyzeWorkflowConcurrently(ctx context.Context, 
 		default:
 		}
 
-		var standardFindings []rules.Finding
 		// Use the RuleEngine for context-aware analysis (severity adjustment, suppression)
 		engine := rules.NewRuleEngine(job.Config)
-		standardFindings = engine.ExecuteRules(job.Workflow, job.StandardRules)
+		standardFindings, err := engine.ExecuteRules(job.Workflow, job.StandardRules)
+		if err != nil {
+			errChan <- fmt.Errorf("rule evaluation error: %w", err)
+			return
+		}
 
 		mu.Lock()
 		allFindings = append(allFindings, standardFindings...)

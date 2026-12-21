@@ -92,7 +92,7 @@ func BenchmarkRuleEngine(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				_ = engine.ExecuteRules(wf, all)
+				_, _ = engine.ExecuteRules(wf, all)
 			}
 		})
 	}

@@ -25,9 +25,12 @@ import (
 
 // LineMapper provides line number mapping and calculation services
 type LineMapper struct {
-	content     string
-	lines       []string
-	lineToChar  []int
+	content    string
+	lines      []string
+	lowerLines []string // lines lowercased once, for case-insensitive matching
+	lineToChar []int
+	// initialized guards eager construction in initialize; mappers are shared
+	// read-only afterwards.
 	initialized bool
 }
 
@@ -170,6 +173,13 @@ func (lm *LineMapper) initialize() {
 	}
 
 	lm.lines = strings.Split(lm.content, "\n")
+	// Lowercase once instead of once per candidate word per search: fuzzy
+	// matching scans every line for every pattern, which made ToLower the
+	// dominant cost of a large-workflow scan.
+	lm.lowerLines = make([]string, len(lm.lines))
+	for i, line := range lm.lines {
+		lm.lowerLines[i] = strings.ToLower(line)
+	}
 	lm.lineToChar = make([]int, len(lm.lines)+1)
 
 	// Build line-to-character position mapping. lineToChar is sorted by
@@ -298,14 +308,17 @@ func (lm *LineMapper) findByFuzzyMatch(pattern FindPattern) *LineResult {
 	if len(words) == 0 {
 		return nil
 	}
+	for i, word := range words {
+		words[i] = strings.ToLower(word)
+	}
 
 	bestMatch := -1
 	bestScore := 0
 
-	for i, line := range lm.lines {
+	for i, lowerLine := range lm.lowerLines {
 		score := 0
 		for _, word := range words {
-			if strings.Contains(strings.ToLower(line), strings.ToLower(word)) {
+			if strings.Contains(lowerLine, word) {
 				score++
 			}
 		}

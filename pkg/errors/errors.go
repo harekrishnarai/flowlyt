@@ -91,14 +91,20 @@ func (e *FlowlytError) Is(target error) bool {
 	return false
 }
 
-// UserFriendlyMessage returns a user-friendly error message with suggestions
+// UserFriendlyMessage returns a user-friendly error message with suggestions.
+// It uses the same "flowlyt: error:" prefix as generic errors and keeps the
+// underlying cause, which would otherwise be dropped from the report.
 func (e *FlowlytError) UserFriendlyMessage() string {
 	var sb strings.Builder
-	sb.WriteString("❌ ")
+	sb.WriteString("flowlyt: error: ")
 	sb.WriteString(e.Message)
+	if e.Cause != nil {
+		sb.WriteString(": ")
+		sb.WriteString(e.Cause.Error())
+	}
 
 	if len(e.Suggestions) > 0 {
-		sb.WriteString("\n\n💡 Suggestions:")
+		sb.WriteString("\n\nSuggestions:")
 		for _, suggestion := range e.Suggestions {
 			sb.WriteString("\n   • ")
 			sb.WriteString(suggestion)

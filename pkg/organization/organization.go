@@ -34,6 +34,7 @@ import (
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/rules"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/shell"
+	"github.com/harekrishnarai/flowlyt/v2/pkg/terminal"
 )
 
 // RepositoryFilter is now defined in the github package
@@ -104,7 +105,9 @@ func NewAnalyzer(client *github.Client, cfg *config.Config, maxWorkers int, show
 		client:     client,
 		config:     cfg,
 		maxWorkers: maxWorkers,
-		progress:   showProgress,
+		// Progress rewrites a line with \r, which only makes sense on an
+		// interactive terminal; --no-progress arrives as showProgress=false.
+		progress: showProgress && terminal.IsTerminalWriter(os.Stderr),
 	}
 }
 

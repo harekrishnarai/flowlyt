@@ -33,7 +33,10 @@ jobs:
       - run: curl https://example.com/install.sh | bash
 `)
 
-	findings := rules.NewRuleEngine(nil).ExecuteRules(wf, rules.StandardRules())
+	findings, err := rules.NewRuleEngine(nil).ExecuteRules(wf, rules.StandardRules())
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	var target *rules.Finding
 	for i := range findings {

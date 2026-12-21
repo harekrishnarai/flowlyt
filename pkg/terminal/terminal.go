@@ -238,6 +238,13 @@ func (t *Terminal) IsTTY() bool {
 	return t.isTTY
 }
 
+// IsTerminalWriter reports whether w is an interactive terminal. Progress
+// output uses it to avoid writing control characters into pipes and files.
+func IsTerminalWriter(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	return ok && term.IsTerminal(int(f.Fd()))
+}
+
 // Print writes formatted text to the terminal
 func (t *Terminal) Print(text string) {
 	t.mu.Lock()

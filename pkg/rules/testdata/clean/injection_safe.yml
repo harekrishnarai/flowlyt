@@ -1,0 +1,14 @@
+name: clean-injection
+on:
+  issues:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Echo issue title via env
+        env:
+          TITLE: ${{ github.event.issue.title }}
+        run: echo "$TITLE"

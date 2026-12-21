@@ -36,9 +36,14 @@ func agentRuleIDs(t *testing.T, path string, content []byte) []string {
 	engine := NewRuleEngine(nil)
 	engine.SetContextAware(false)
 
+	findings, err := engine.ExecuteRules(workflow, AgentConfigRules())
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	seen := map[string]bool{}
 	var ids []string
-	for _, finding := range engine.ExecuteRules(workflow, AgentConfigRules()) {
+	for _, finding := range findings {
 		if seen[finding.RuleID] {
 			continue
 		}

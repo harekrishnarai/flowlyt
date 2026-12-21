@@ -1,10 +1,12 @@
 package rules_test
 
 import (
+	stderrors "errors"
 	"fmt"
 	"runtime"
 	"testing"
 
+	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/rules"
 )
 
@@ -47,10 +49,16 @@ jobs:
 	// branch, giving a like-for-like reference that still applies
 	// configuration filtering and context-aware adjustment.
 	prev := runtime.GOMAXPROCS(1)
-	sequential := engine.ExecuteRules(wf, all)
+	sequential, err := engine.ExecuteRules(wf, all)
 	runtime.GOMAXPROCS(prev)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	parallel := engine.ExecuteRules(wf, all)
+	parallel, err := engine.ExecuteRules(wf, all)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if len(parallel) != len(sequential) {
 		t.Fatalf("finding count differs: parallel=%d sequential=%d", len(parallel), len(sequential))
@@ -63,6 +71,64 @@ jobs:
 		if got, want := key(parallel[i]), key(sequential[i]); got != want {
 			t.Fatalf("finding %d differs:\n parallel:   %s\n sequential: %s", i, got, want)
 		}
+	}
+}
+
+// A panic inside a rule must be reported as an error, never crash the process.
+// In the parallel branch the panic happens on a worker goroutine, where an
+// unrecovered panic would take the whole process (and the MCP server) down.
+func TestExecuteRulesRecoversRulePanic(t *testing.T) {
+	wf := makeWorkflow(t, `
+name: Panic
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo hi
+`)
+
+	buildRules := func() []rules.Rule {
+		panicRule := rules.Rule{
+			ID: "PANIC_RULE",
+			Check: func(parser.WorkflowFile) []rules.Finding {
+				panic("boom")
+			},
+		}
+		all := make([]rules.Rule, 0, 12)
+		for i := range 11 {
+			all = append(all, rules.Rule{
+				ID:    fmt.Sprintf("OK_%d", i),
+				Check: func(parser.WorkflowFile) []rules.Finding { return nil },
+			})
+		}
+		return append(all, panicRule)
+	}
+
+	tests := []struct {
+		name  string
+		procs int
+	}{
+		{name: "sequential", procs: 1},
+		{name: "parallel", procs: 4},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prev := runtime.GOMAXPROCS(tt.procs)
+			defer runtime.GOMAXPROCS(prev)
+
+			_, err := rules.NewRuleEngine(nil).ExecuteRules(wf, buildRules())
+			if err == nil {
+				t.Fatal("expected an error from the panicking rule, got nil")
+			}
+			var panicErr *rules.RulePanicError
+			if !stderrors.As(err, &panicErr) {
+				t.Fatalf("expected *rules.RulePanicError, got %T: %v", err, err)
+			}
+			if panicErr.RuleID != "PANIC_RULE" {
+				t.Errorf("RuleID = %q, want PANIC_RULE", panicErr.RuleID)
+			}
+		})
 	}
 }
 
@@ -95,9 +161,17 @@ jobs:
 		return s
 	}
 
-	first := render(engine.ExecuteRules(wf, all))
+	firstFindings, err := engine.ExecuteRules(wf, all)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := render(firstFindings)
 	for i := 0; i < 25; i++ {
-		if got := render(engine.ExecuteRules(wf, all)); got != first {
+		runFindings, err := engine.ExecuteRules(wf, all)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := render(runFindings); got != first {
 			t.Fatalf("run %d differed from the first run", i+1)
 		}
 	}
