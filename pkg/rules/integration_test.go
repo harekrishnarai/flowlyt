@@ -30,7 +30,10 @@ func loadFixture(t *testing.T, name string) parser.WorkflowFile {
 func TestFixture_SafeEnvVarIndirection_NoInjectionFinding(t *testing.T) {
 	wf := loadFixture(t, "safe_env_var_indirection.yml")
 	engine := rules.NewRuleEngine(nil)
-	findings := engine.ExecuteRules(wf, rules.StandardRules())
+	findings, err := engine.ExecuteRules(wf, rules.StandardRules())
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, f := range findings {
 		if f.RuleID == "INJECTION_VULNERABILITY" {
 			t.Errorf("false positive INJECTION_VULNERABILITY on safe env-var indirection fixture: %s", f.Evidence)
@@ -41,7 +44,10 @@ func TestFixture_SafeEnvVarIndirection_NoInjectionFinding(t *testing.T) {
 func TestFixture_SafePRTLabeler_NoCriticalFindings(t *testing.T) {
 	wf := loadFixture(t, "safe_prt_labeler.yml")
 	engine := rules.NewRuleEngine(nil)
-	findings := engine.ExecuteRules(wf, rules.StandardRules())
+	findings, err := engine.ExecuteRules(wf, rules.StandardRules())
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, f := range findings {
 		if f.Severity == rules.Critical {
 			t.Errorf("false positive CRITICAL finding on safe PRT labeler fixture: %s / %s", f.RuleID, f.Evidence)

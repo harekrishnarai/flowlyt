@@ -1,0 +1,12 @@
+name: clean-artifact
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: pr-build
+      - run: echo "inspect only, no execution of artifact"

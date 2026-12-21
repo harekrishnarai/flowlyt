@@ -140,9 +140,10 @@ jobs:
 	}
 }
 
-// TestPRT_MediumForBaseCheckout verifies that pull_request_target + checkout without a ref
-// (defaults to base branch) yields a MEDIUM finding.
-func TestPRT_MediumForBaseCheckout(t *testing.T) {
+// TestPRT_LowForBaseCheckout verifies that pull_request_target + checkout without a ref
+// (defaults to base branch) is only a LOW hardening note: the base tree is
+// trusted repository content, so no untrusted PR code runs.
+func TestPRT_LowForBaseCheckout(t *testing.T) {
 	wf := buildPRTWorkflowFile(t, `
 name: PR Base Checkout
 on: pull_request_target
@@ -166,8 +167,8 @@ jobs:
 		if f.Severity == rules.Critical {
 			t.Errorf("expected non-CRITICAL severity for base checkout, got CRITICAL (evidence: %s)", f.Evidence)
 		}
-		if f.Severity != rules.Medium {
-			t.Errorf("expected MEDIUM severity for base checkout, got %s", f.Severity)
+		if f.Severity != rules.Low {
+			t.Errorf("expected LOW severity for base checkout, got %s", f.Severity)
 		}
 	}
 }
@@ -285,8 +286,8 @@ jobs:
 		t.Fatal("expected INSECURE_PULL_REQUEST_TARGET finding for array-style trigger, got none")
 	}
 	for _, f := range findings {
-		if f.Severity != rules.Medium {
-			t.Errorf("expected MEDIUM for array-style pull_request_target + base checkout, got %s", f.Severity)
+		if f.Severity != rules.Low {
+			t.Errorf("expected LOW for array-style pull_request_target + base checkout, got %s", f.Severity)
 		}
 	}
 }

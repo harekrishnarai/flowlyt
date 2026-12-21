@@ -181,47 +181,47 @@ jobs:
 
 func main() {
 	fmt.Println("=== Enhanced AST Analysis with P1 Improvements ===")
-	
+
 	// Create analyzer with enhanced configuration
 	config := &ast.ASTConfig{
-		EnableActionAnalysis:     true,
-		EnableShellAnalysis:      true,
+		EnableActionAnalysis:       true,
+		EnableShellAnalysis:        true,
 		EnableAdvancedReachability: true,
-		TrustMarketplaceActions:  false, // Be more strict for demo
-		MaxComplexityThreshold:   5,     // Lower threshold to catch more complex conditions
-		EnableContextAnalysis:    true,
+		TrustMarketplaceActions:    false, // Be more strict for demo
+		MaxComplexityThreshold:     5,     // Lower threshold to catch more complex conditions
+		EnableContextAnalysis:      true,
 	}
-	
+
 	analyzer := ast.NewASTAnalyzerWithConfig(config)
-	
+
 	// Parse the enhanced workflow
 	start := time.Now()
 	workflowAST, err := analyzer.ParseWorkflow(enhancedWorkflow)
 	parseTime := time.Since(start)
-	
+
 	if err != nil {
 		fmt.Printf("ERROR: Failed to parse workflow: %v\n", err)
 		return
 	}
-	
+
 	fmt.Printf("Workflow parsed in %v\n", parseTime)
 	fmt.Printf("Jobs found: %d\n", len(workflowAST.Jobs))
-	
+
 	// Perform comprehensive analysis
 	start = time.Now()
 	result, err := analyzer.AnalyzeWorkflowComprehensive(workflowAST)
 	analysisTime := time.Since(start)
-	
+
 	if err != nil {
 		fmt.Printf("ERROR: Comprehensive analysis failed: %v\n", err)
 		return
 	}
-	
+
 	fmt.Printf("Comprehensive analysis completed in %v\n\n", analysisTime)
-	
+
 	// Display results
 	displayResults(result)
-	
+
 	// Performance summary
 	fmt.Printf("\n=== Performance Summary ===\n")
 	fmt.Printf("Parse time: %v\n", parseTime)
@@ -232,7 +232,7 @@ func main() {
 
 func displayResults(result *ast.ComprehensiveAnalysisResult) {
 	fmt.Println("=== Enhanced Analysis Results ===")
-	
+
 	// Security metrics
 	metrics := result.GetSecurityMetrics()
 	fmt.Printf("\n🛡️  Security Metrics:\n")
@@ -242,7 +242,7 @@ func displayResults(result *ast.ComprehensiveAnalysisResult) {
 	fmt.Printf("  Dangerous shell commands: %d\n", metrics.DangerousCommands)
 	fmt.Printf("  Complex conditions: %d\n", metrics.ComplexConditions)
 	fmt.Printf("  Sensitive data flows: %d\n", metrics.SensitiveDataFlows)
-	
+
 	// Reachability analysis
 	fmt.Printf("\n🎯 Reachability Analysis:\n")
 	reachableCount := 0
@@ -253,26 +253,26 @@ func displayResults(result *ast.ComprehensiveAnalysisResult) {
 			fmt.Printf("  ❌ Unreachable: %s\n", nodeID)
 		}
 	}
-	fmt.Printf("  ✅ Reachable nodes: %d/%d (%.1f%%)\n", 
+	fmt.Printf("  ✅ Reachable nodes: %d/%d (%.1f%%)\n",
 		reachableCount, len(result.ReachabilityAnalysis),
 		float64(reachableCount)/float64(len(result.ReachabilityAnalysis))*100)
-	
+
 	// Action analysis results
 	fmt.Printf("\n🎭 Action Analysis (%d actions):\n", len(result.ActionAnalyses))
 	for i, actionAnalysis := range result.ActionAnalyses {
 		fmt.Printf("  Action %d: %s\n", i+1, actionAnalysis.ActionName)
 		fmt.Printf("    Trusted vendor: %t\n", actionAnalysis.Metadata.TrustedVendor)
 		fmt.Printf("    Source: %s\n", actionAnalysis.Metadata.Source)
-		
+
 		if len(actionAnalysis.Risks) > 0 {
 			fmt.Printf("    ⚠️  Risks: %s\n", strings.Join(actionAnalysis.Risks, ", "))
 		}
-		
+
 		if len(actionAnalysis.DataFlowRisks) > 0 {
 			fmt.Printf("    🔄 Data flow risks: %s\n", strings.Join(actionAnalysis.DataFlowRisks, ", "))
 		}
 	}
-	
+
 	// Shell analysis results
 	fmt.Printf("\n💻 Shell Analysis (%d commands):\n", len(result.ShellAnalyses))
 	for i, shellCmd := range result.ShellAnalyses {
@@ -282,22 +282,22 @@ func displayResults(result *ast.ComprehensiveAnalysisResult) {
 		fmt.Printf("    Redirections: %d\n", len(shellCmd.Redirections))
 		fmt.Printf("    Pipes: %d\n", len(shellCmd.Pipes))
 		fmt.Printf("    Substitutions: %d\n", len(shellCmd.Substitutions))
-		
+
 		if len(shellCmd.SecurityRisks) > 0 {
 			fmt.Printf("    ⚠️  Security risks: %s\n", strings.Join(shellCmd.SecurityRisks, ", "))
 		}
-		
+
 		if len(shellCmd.DataFlowRisks) > 0 {
 			fmt.Printf("    🔄 Data flow risks: %s\n", strings.Join(shellCmd.DataFlowRisks, ", "))
 		}
-		
+
 		// Show dangerous commands
 		for _, cmd := range shellCmd.ParsedCommands {
 			if cmd.Dangerous {
 				fmt.Printf("    🚨 Dangerous command: %s (%s)\n", cmd.Command, cmd.Category)
 			}
 		}
-		
+
 		// Show sensitive variables
 		for _, variable := range shellCmd.Variables {
 			if variable.Sensitive {
@@ -305,7 +305,7 @@ func displayResults(result *ast.ComprehensiveAnalysisResult) {
 			}
 		}
 	}
-	
+
 	// Complex conditions
 	if len(result.ComplexConditions) > 0 {
 		fmt.Printf("\n🧮 Complex Conditions:\n")
@@ -315,7 +315,7 @@ func displayResults(result *ast.ComprehensiveAnalysisResult) {
 			fmt.Printf("    Context dependency: %t\n", condition.ContextDependency)
 			fmt.Printf("    Operators: %s\n", strings.Join(condition.Operators, ", "))
 			fmt.Printf("    Functions: %s\n", strings.Join(condition.Functions, ", "))
-			
+
 			if len(condition.Github) > 0 {
 				fmt.Printf("    GitHub context: %s\n", strings.Join(condition.Github, ", "))
 			}
@@ -324,12 +324,12 @@ func displayResults(result *ast.ComprehensiveAnalysisResult) {
 			}
 		}
 	}
-	
+
 	// Data flow analysis
 	fmt.Printf("\n🔄 Data Flow Analysis (%d flows):\n", len(result.DataFlows))
 	criticalFlows := 0
 	highFlows := 0
-	
+
 	for _, flow := range result.DataFlows {
 		switch flow.Severity {
 		case "CRITICAL":
@@ -338,22 +338,22 @@ func displayResults(result *ast.ComprehensiveAnalysisResult) {
 			highFlows++
 		}
 	}
-	
+
 	fmt.Printf("  Critical severity flows: %d\n", criticalFlows)
 	fmt.Printf("  High severity flows: %d\n", highFlows)
-	fmt.Printf("  Total tainted flows: %d\n", 
+	fmt.Printf("  Total tainted flows: %d\n",
 		len(result.DataFlows)) // All flows in our current implementation are tainted
-	
+
 	// Show a few example flows
 	if len(result.DataFlows) > 0 {
 		fmt.Printf("  Example flows:\n")
 		for i, flow := range result.DataFlows[:min(3, len(result.DataFlows))] {
-			fmt.Printf("    Flow %d: %s → %s (%s)\n", 
+			fmt.Printf("    Flow %d: %s → %s (%s)\n",
 				i+1, flow.SourceID, flow.SinkID, flow.Severity)
 			fmt.Printf("      Risk: %s\n", flow.Risk)
 		}
 	}
-	
+
 	// Overall security risks
 	if len(result.SecurityRisks) > 0 {
 		fmt.Printf("\n⚠️  All Security Risks:\n")
@@ -361,7 +361,7 @@ func displayResults(result *ast.ComprehensiveAnalysisResult) {
 		for _, risk := range result.SecurityRisks {
 			riskCounts[risk]++
 		}
-		
+
 		for risk, count := range riskCounts {
 			if count > 1 {
 				fmt.Printf("  %s (×%d)\n", risk, count)

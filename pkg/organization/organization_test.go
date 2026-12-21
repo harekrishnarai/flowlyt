@@ -40,8 +40,13 @@ func TestNewAnalyzer(t *testing.T) {
 		t.Errorf("Expected maxWorkers to be 4, got %d", analyzer.maxWorkers)
 	}
 
-	if !analyzer.progress {
-		t.Error("Expected progress to be true")
+	// Progress rewrites a line with \r, so it is gated on stderr being an
+	// interactive terminal. Under `go test` it is not, even when requested.
+	if analyzer.progress {
+		t.Error("Expected progress to be disabled when stderr is not a terminal")
+	}
+	if quiet := NewAnalyzer(client, cfg, 4, false); quiet.progress {
+		t.Error("Expected progress to be disabled by --no-progress")
 	}
 }
 

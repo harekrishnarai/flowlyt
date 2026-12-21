@@ -99,8 +99,12 @@ func checkInsecurePullRequestTarget(workflow parser.WorkflowFile) []Finding {
 			severity = Critical
 			evidence = "pull_request_target with checkout of untrusted PR head ref (head.sha/head.ref/github.head_ref)"
 		case prtBaseCheckout:
-			severity = Medium
-			evidence = "pull_request_target with checkout (no untrusted ref — checks out base branch)"
+			// Checking out the base branch does not execute PR code: the tree
+			// is the repository's own trusted content. The persisted token in
+			// .git/config is covered by ARTIPACKED when an artifact upload
+			// could expose it, so this is a hardening note, not a vulnerability.
+			severity = Low
+			evidence = "pull_request_target with checkout of the base branch (no untrusted PR ref; PR code is not executed)"
 		case prtNoCheckout:
 			// No-checkout PRT workflows (labelers, commenters) are safe by design.
 			// Emitting an Info finding per job pollutes reports without actionable value.

@@ -17,6 +17,7 @@ limitations under the License.
 package report
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -27,6 +28,33 @@ import (
 
 	"github.com/harekrishnarai/flowlyt/v2/pkg/rules"
 )
+
+// Overwriting an existing, longer report must leave valid JSON: go-sarif's
+// WriteFile does not truncate, so a naive write leaves the old tail behind.
+func TestSARIFOverwriteTruncates(t *testing.T) {
+	outputFile := filepath.Join(t.TempDir(), "overwrite.sarif")
+	if err := os.WriteFile(outputFile, bytes.Repeat([]byte("x"), 64<<10), 0o644); err != nil {
+		t.Fatalf("seeding long file: %v", err)
+	}
+
+	result := ScanResult{
+		Repository: "test-repo",
+		ScanTime:   time.Now(),
+		Summary:    ResultSummary{},
+	}
+	if err := NewGenerator(result, "sarif", false, outputFile).Generate(); err != nil {
+		t.Fatalf("Generate() error: %v", err)
+	}
+
+	data, err := os.ReadFile(outputFile)
+	if err != nil {
+		t.Fatalf("reading report: %v", err)
+	}
+	var jsonObj map[string]interface{}
+	if err := json.Unmarshal(data, &jsonObj); err != nil {
+		t.Fatalf("overwritten report is not valid JSON (trailing garbage left behind): %v", err)
+	}
+}
 
 func TestSARIFGeneration(t *testing.T) {
 	// Create a test result with findings

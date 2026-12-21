@@ -1,0 +1,10 @@
+name: clean-oidc
+on: push
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "scoped oidc"

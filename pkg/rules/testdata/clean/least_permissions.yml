@@ -1,0 +1,9 @@
+name: clean-permissions
+on: push
+permissions:
+  contents: read
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "no writes"

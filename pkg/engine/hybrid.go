@@ -185,7 +185,10 @@ func (he *HybridEngine) AnalyzeRepository(repoPath string) (*AnalysisResult, err
 	// Analyze with Go rules
 	if he.config.EnableGoRules && he.goRuleEngine != nil {
 		for _, workflow := range result.Workflows {
-			goFindings := he.analyzeWithGoRules(workflow)
+			goFindings, err := he.analyzeWithGoRules(workflow)
+			if err != nil {
+				return nil, fmt.Errorf("go rule analysis failed: %w", err)
+			}
 			result.GoFindings = append(result.GoFindings, goFindings...)
 		}
 	}
@@ -262,7 +265,10 @@ func (he *HybridEngine) AnalyzeWorkflow(workflowPath string) (*AnalysisResult, e
 
 	// Analyze with Go rules
 	if he.config.EnableGoRules && he.goRuleEngine != nil {
-		goFindings := he.analyzeWithGoRules(workflow)
+		goFindings, err := he.analyzeWithGoRules(workflow)
+		if err != nil {
+			return nil, fmt.Errorf("go rule analysis failed: %w", err)
+		}
 		result.GoFindings = goFindings
 	}
 
@@ -287,7 +293,7 @@ func (he *HybridEngine) AnalyzeWorkflow(workflowPath string) (*AnalysisResult, e
 }
 
 // analyzeWithGoRules analyzes a workflow using Go-based rules
-func (he *HybridEngine) analyzeWithGoRules(workflow *platform.Workflow) []rules.Finding {
+func (he *HybridEngine) analyzeWithGoRules(workflow *platform.Workflow) ([]rules.Finding, error) {
 	// Convert platform.Workflow to parser.WorkflowFile for compatibility
 	// This is a bridge until we fully migrate to the new architecture
 	workflowFile := he.convertToLegacyWorkflow(workflow)
@@ -307,7 +313,7 @@ func (he *HybridEngine) analyzeWithGoRules(workflow *platform.Workflow) []rules.
 		allFindings = append(allFindings, findings...)
 	}
 
-	return allFindings
+	return allFindings, nil
 }
 
 // convertToLegacyWorkflow converts new platform.Workflow to legacy parser.WorkflowFile

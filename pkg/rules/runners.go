@@ -24,25 +24,17 @@ import (
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 )
 
+// githubHostedRunnerPattern matches GitHub-hosted image labels. GitHub adds
+// images regularly (ubuntu-24.04, macos-14, windows-2025, ...), so the family
+// shape is matched instead of a hardcoded list that goes stale and reports
+// real hosted runners as unknown.
+var githubHostedRunnerPattern = regexp.MustCompile(`^(ubuntu|windows|macos)-(latest|\d+(\.\d+)?(-arm64|-arm|-large|-xlarge)?)$`)
+
 // checkRunnerLabels validates GitHub-hosted and self-hosted runner labels
 func checkRunnerLabels(workflow parser.WorkflowFile) []Finding {
 	var findings []Finding
 
 	lineMapper := linenum.NewLineMapper(workflow.Content)
-
-	// Known GitHub-hosted runner labels
-	githubHostedRunners := map[string]bool{
-		"ubuntu-latest":  true,
-		"ubuntu-22.04":   true,
-		"ubuntu-20.04":   true,
-		"windows-latest": true,
-		"windows-2022":   true,
-		"windows-2019":   true,
-		"macos-latest":   true,
-		"macos-13":       true,
-		"macos-12":       true,
-		"macos-11":       true,
-	}
 
 	for jobName, job := range workflow.Workflow.Jobs {
 		runsOnStr := ""
@@ -97,7 +89,7 @@ func checkRunnerLabels(workflow parser.WorkflowFile) []Finding {
 
 			// Check for unknown runner labels (not GitHub-hosted and not self-hosted format).
 			// Skip dynamic matrix expressions like ${{ matrix.os }} — these are valid at runtime.
-			if !githubHostedRunners[runsOnStr] && !strings.Contains(runsOnStr, "self-hosted") && !strings.Contains(runsOnStr, "${{") {
+			if !githubHostedRunnerPattern.MatchString(runsOnStr) && !strings.Contains(runsOnStr, "self-hosted") && !strings.Contains(runsOnStr, "${{") {
 				lineResult := lineMapper.FindLineNumber(linenum.FindPattern{
 					Key:   "runs-on",
 					Value: runsOnStr,

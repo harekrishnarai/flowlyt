@@ -64,6 +64,21 @@ func (e *exitCodeError) Error() string {
 	return fmt.Sprintf("exit code %d", e.code)
 }
 
+// usageError suppresses urfave/cli's default behavior of printing a usage
+// error and the full help text to App.Writer (stdout), which corrupts
+// machine-readable output and the MCP protocol stream. Returning the error
+// lets main report it once on stderr.
+func usageError(_ *cli.Context, err error, _ bool) error { return err }
+
+// installUsageErrorHandler applies usageError to the app and its subcommands
+// (subcommands do not inherit the app-level hook).
+func installUsageErrorHandler(app *cli.App) {
+	app.OnUsageError = usageError
+	for _, command := range app.Commands {
+		command.OnUsageError = usageError
+	}
+}
+
 func main() {
 	exitCode := 0
 	// Catch panics during CLI setup and provide user-friendly error messages
@@ -400,6 +415,8 @@ func main() {
 		},
 	}
 
+	installUsageErrorHandler(app)
+
 	if err := app.RunContext(ctx, os.Args); err != nil {
 		var exitErr *exitCodeError
 		switch {
@@ -437,7 +454,9 @@ func analyzeOrgAction(c *cli.Context) error {
 
 // mcpAction runs the Model Context Protocol server on stdin/stdout.
 func mcpAction(c *cli.Context) error {
-	return mcp.NewServer(os.Stdin, os.Stdout, version).Serve()
+	// c.Context carries the signal context created in main, so an interrupt
+	// stops the server even while the client keeps stdin open.
+	return mcp.NewServer(os.Stdin, os.Stdout, version).ServeContext(c.Context)
 }
 
 // loadAndOverrideConfig loads configuration and applies CLI flag overrides
@@ -831,10 +850,10 @@ func runAnalysis(c *cli.Context, workflowFiles []parser.WorkflowFile, standardRu
 // runAgentConfigAnalysis audits AI agent and MCP configuration files through
 // the same rule engine as workflows. Only AI_AGENT rules run: a JSON manifest
 // is not a CI workflow, so workflow rules would only misfire on it.
-func runAgentConfigAnalysis(files []agentconfig.File, standardRules []rules.Rule, cfg *config.Config) []rules.Finding {
+func runAgentConfigAnalysis(files []agentconfig.File, standardRules []rules.Rule, cfg *config.Config) ([]rules.Finding, error) {
 	agentRules := rules.FilterRulesByCategory(standardRules, rules.AIAgent)
 	if len(agentRules) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	engine := rules.NewRuleEngine(cfg)
@@ -845,9 +864,13 @@ func runAgentConfigAnalysis(files []agentconfig.File, standardRules []rules.Rule
 	var findings []rules.Finding
 	for _, file := range files {
 		workflow := parser.WorkflowFile{Path: file.Path, Name: file.Name, Content: file.Content}
-		findings = append(findings, engine.ExecuteRules(workflow, agentRules)...)
+		ruleFindings, err := engine.ExecuteRules(workflow, agentRules)
+		if err != nil {
+			return nil, fmt.Errorf("failed to scan agent configuration %s: %w", file.Path, err)
+		}
+		findings = append(findings, ruleFindings...)
 	}
-	return findings
+	return findings, nil
 }
 
 // runDependabotAnalysis discovers and audits Dependabot configuration files.
@@ -956,6 +979,7 @@ func enhanceFindingsWithAI(c *cli.Context, findings []rules.Finding, workflowFil
 		RequestTimeout: time.Duration(c.Int("ai-timeout")) * time.Second,
 		Workers:        c.Int("ai-workers"),
 		Contexts:       ai.NewContextProvider(workflowFiles),
+		NoProgress:     c.Bool("no-progress"),
 	})
 	defer analyzer.Close()
 
@@ -1399,7 +1423,11 @@ func scan(c *cli.Context, outputFormat, outputFile string) error {
 	// AI agent and MCP configuration is another separate input type, audited
 	// through the same rule engine as workflows but with its own rule subset.
 	if len(agentFiles) > 0 {
-		allFindings = append(allFindings, runAgentConfigAnalysis(agentFiles, standardRules, cfg)...)
+		agentFindings, agentErr := runAgentConfigAnalysis(agentFiles, standardRules, cfg)
+		if agentErr != nil {
+			return agentErr
+		}
+		allFindings = append(allFindings, agentFindings...)
 	}
 
 	astInsights := astutil.CollectInsights(workflowFiles)
@@ -1645,7 +1673,7 @@ func generateOrganizationReport(result *organization.OrganizationResult, outputF
 
 	// Show basic repository list even in summary mode
 	if len(result.RepositoryResults) > 0 {
-		fmt.Printf("\n� Analyzed Repositories:\n")
+		fmt.Printf("\n📁 Analyzed Repositories:\n")
 		for _, repoResult := range result.RepositoryResults {
 			if repoResult.Error != nil {
 				fmt.Printf("  ❌ %s: %v\n", repoResult.Repository.FullName, repoResult.Error)

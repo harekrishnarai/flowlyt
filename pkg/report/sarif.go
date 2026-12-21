@@ -37,7 +37,17 @@ func (g *Generator) generateSARIFReport() error {
 	}
 
 	if g.FilePath != "" {
-		err = report.WriteFile(g.FilePath)
+		// go-sarif's WriteFile opens without O_TRUNC, so overwriting a longer
+		// report leaves trailing garbage and invalidates the JSON. Truncate the
+		// file first, then serialize into it.
+		var file *os.File
+		file, err = os.Create(g.FilePath)
+		if err == nil {
+			err = report.PrettyWrite(file)
+			if closeErr := file.Close(); err == nil {
+				err = closeErr
+			}
+		}
 		if err != nil {
 			return fmt.Errorf("failed to write SARIF report to file: %w", err)
 		}
