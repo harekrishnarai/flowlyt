@@ -47,8 +47,7 @@ jobs:
           ./flowlyt scan --repo . \
             --output sarif \
             --output-file flowlyt-results.sarif \
-            --min-severity MEDIUM \
-            --no-banner
+            --min-severity MEDIUM
 
       - name: Display scan results
         if: always()
