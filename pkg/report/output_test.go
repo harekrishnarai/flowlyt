@@ -156,6 +156,31 @@ func TestTruncateIsRuneSafe(t *testing.T) {
 	}
 }
 
+func TestReportSnippetsDontRestoreMaskedCredentials(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ci.yml")
+	if err := os.WriteFile(path, []byte("name: CI\npassword: never-print-this-value\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result := ScanResult{Findings: []rules.Finding{
+		{RuleID: "BROAD_PERMISSIONS", Severity: rules.High, FilePath: path, LineNumber: 1},
+		{RuleID: "HARDCODED_SECRET", Severity: rules.Critical, FilePath: path, LineNumber: 2},
+	}}
+	for _, format := range []string{"json", "cli", "sarif"} {
+		out := filepath.Join(dir, "report."+format)
+		if err := NewGenerator(result, format, false, out).Generate(); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), "never-print-this-value") || !strings.Contains(string(data), "HARDCODED_SECRET") {
+			t.Errorf("%s leaked a value or dropped the finding", format)
+		}
+	}
+}
+
 func TestMaskSecretsIsRuneSafe(t *testing.T) {
 	input := "秘密のトークンabcdef"
 	got := MaskSecrets(input)

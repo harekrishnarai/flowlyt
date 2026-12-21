@@ -30,22 +30,31 @@ import (
 type locationIndex struct {
 	lines     []string
 	yamlPaths map[int]string
+	byPath    map[string]int
 }
 
 func newLocationIndex(content []byte) *locationIndex {
 	if len(content) == 0 {
 		return nil
 	}
+	paths, lines := buildYAMLPathIndex(content)
 	return &locationIndex{
 		lines:     strings.Split(string(content), "\n"),
-		yamlPaths: buildYAMLPathIndex(content),
+		yamlPaths: paths,
+		byPath:    lines,
 	}
 }
 
 // enrich fills Column, EndColumn, and YAMLPath when they can be derived
 // exactly. Existing values are never overwritten.
 func (li *locationIndex) enrich(f *Finding) {
-	if li == nil || f == nil || f.LineNumber <= 0 {
+	if li == nil || f == nil {
+		return
+	}
+	if f.LineNumber == 0 && f.YAMLPath != "" {
+		f.LineNumber = li.byPath[f.YAMLPath]
+	}
+	if f.LineNumber <= 0 {
 		return
 	}
 	if f.YAMLPath == "" {
@@ -83,23 +92,33 @@ func firstEvidenceLine(evidence string) string {
 // buildYAMLPathIndex maps a source line to the most specific YAML path on it,
 // e.g. "jobs.build.steps[0].run". Lines carrying several equally specific
 // paths are omitted.
-func buildYAMLPathIndex(content []byte) map[int]string {
+func buildYAMLPathIndex(content []byte) (map[int]string, map[string]int) {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(content, &doc); err != nil {
-		return nil
+		return nil, nil
 	}
 
-	candidates := make(map[int]map[string]struct{})
+	// A line can have several candidates (sequence, key and value).
+	// Retain only the longest path and whether it is tied.
+	index := make(map[int]string)
+	lines := make(map[string]int)
+	ties := make(map[int]bool)
 	add := func(line int, path string) {
 		if line <= 0 || path == "" {
 			return
 		}
-		set := candidates[line]
-		if set == nil {
-			set = make(map[string]struct{})
-			candidates[line] = set
+		// Multiple paths may share a line in flow-style YAML. Preserve
+		// each reverse lookup, even when the forward mapping is ambiguous.
+		if lines[path] == 0 {
+			lines[path] = line
 		}
-		set[path] = struct{}{}
+		prev := index[line]
+		if len(path) > len(prev) {
+			index[line] = path
+			delete(ties, line)
+		} else if len(path) == len(prev) && path != prev {
+			ties[line] = true
+		}
 	}
 
 	var walk func(node *yaml.Node, path string)
@@ -128,13 +147,10 @@ func buildYAMLPathIndex(content []byte) map[int]string {
 	}
 	walk(&doc, "")
 
-	index := make(map[int]string, len(candidates))
-	for line, set := range candidates {
-		if path := mostSpecificPath(set); path != "" {
-			index[line] = path
-		}
+	for line := range ties {
+		delete(index, line)
 	}
-	return index
+	return index, lines
 }
 
 func joinYAMLPath(parent, key string) string {
@@ -142,23 +158,4 @@ func joinYAMLPath(parent, key string) string {
 		return key
 	}
 	return parent + "." + key
-}
-
-// mostSpecificPath returns the longest candidate when it is unique. A tie
-// means the line is genuinely ambiguous, so nothing is returned.
-func mostSpecificPath(set map[string]struct{}) string {
-	best := ""
-	tied := false
-	for path := range set {
-		switch {
-		case len(path) > len(best):
-			best, tied = path, false
-		case len(path) == len(best) && path != best:
-			tied = true
-		}
-	}
-	if tied {
-		return ""
-	}
-	return best
 }

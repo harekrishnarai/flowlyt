@@ -4,5 +4,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: sanitized
-        run: echo "${{ toJSON(github.event.pull_request.title) }}"
+      - name: JSON as data
+        env:
+          DATA: ${{ toJSON(github.event.pull_request.title) }}
+        run: echo "$DATA"

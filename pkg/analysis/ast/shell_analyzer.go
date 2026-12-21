@@ -190,26 +190,24 @@ func (sa *ShellAnalyzer) parseCommandSegment(cmd string) *CommandSegment {
 	return segment
 }
 
-// categorizeCommand categorizes a command by its primary function
+// Preserve word boundaries for paths and command wrappers, with stable
+// precedence when a token contains names from multiple categories.
+var commandCategories = []struct {
+	name    string
+	pattern *regexp.Regexp
+}{
+	{"network", regexp.MustCompile(`\b(curl|wget|nc|netcat|ssh|scp|rsync|git|pip|npm|docker)\b`)},
+	{"file", regexp.MustCompile(`\b(cat|head|tail|grep|awk|sed|cut|sort|uniq|find|ls|cp|mv|rm)\b`)},
+	{"system", regexp.MustCompile(`\b(sudo|su|chmod|chown|mount|umount|ps|kill|systemctl|service)\b`)},
+	{"data", regexp.MustCompile(`\b(base64|openssl|gpg|gzip|tar|zip|unzip)\b`)},
+}
+
 func (sa *ShellAnalyzer) categorizeCommand(command string) string {
-	networkCommands := []string{"curl", "wget", "nc", "netcat", "ssh", "scp", "rsync", "git", "pip", "npm", "docker"}
-	fileCommands := []string{"cat", "head", "tail", "grep", "awk", "sed", "cut", "sort", "uniq", "find", "ls", "cp", "mv", "rm"}
-	systemCommands := []string{"sudo", "su", "chmod", "chown", "mount", "umount", "ps", "kill", "systemctl", "service"}
-	dataCommands := []string{"base64", "openssl", "gpg", "gzip", "tar", "zip", "unzip"}
-
-	commandCategories := map[string]string{
-		"network": strings.Join(networkCommands, "|"),
-		"file":    strings.Join(fileCommands, "|"),
-		"system":  strings.Join(systemCommands, "|"),
-		"data":    strings.Join(dataCommands, "|"),
-	}
-
-	for category, pattern := range commandCategories {
-		if matched, _ := regexp.MatchString(fmt.Sprintf(`\b(%s)\b`, pattern), command); matched {
-			return category
+	for _, category := range commandCategories {
+		if category.pattern.MatchString(command) {
+			return category.name
 		}
 	}
-
 	return "other"
 }
 

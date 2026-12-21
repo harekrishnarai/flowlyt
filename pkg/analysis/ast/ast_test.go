@@ -20,6 +20,38 @@ import (
 	"testing"
 )
 
+func TestCommandBoundaries(t *testing.T) {
+	analyzer := NewShellAnalyzer()
+	for cmd, want := range map[string]string{"/bin/curl": "network", "git-rm": "network", "gitty": "other", "gzip": "data", "chmod": "system", "head": "file"} {
+		if got := analyzer.categorizeCommand(cmd); got != want {
+			t.Errorf("%q: got %s, want %s", cmd, got, want)
+		}
+	}
+}
+
+func TestDataFlowKeepsShortestPathAndDistinctSources(t *testing.T) {
+	graph := NewCallGraph()
+	graph.addEdge("start", "via")
+	graph.addEdge("start", "end")
+	graph.addEdge("via", "end")
+	graph.addEdge("end", "start")
+	analyzer := NewDataFlowAnalyzer()
+	for _, id := range []string{"TOKEN", "SECRET", "UNRELATED"} {
+		analyzer.sources[id] = &DataSource{ID: id, NodeID: "start", Name: id, Type: "output"}
+	}
+	analyzer.sinks["publish"] = &DataSink{ID: "publish", NodeID: "end", Name: "publish_token", Type: "log"}
+	analyzer.sinks["unreachable"] = &DataSink{ID: "unreachable", NodeID: "other", Name: "secret_token", Type: "log"}
+	analyzer.traceDataFlowsWithCallGraph(nil, graph)
+	if len(analyzer.flows) != 2 {
+		t.Fatalf("expected both related sources, got %v", analyzer.flows)
+	}
+	for _, flow := range analyzer.flows {
+		if flow.SourceID == "UNRELATED" || flow.SinkID != "publish" || len(flow.Path) != 2 || flow.Path[0] != "start" || flow.Path[1] != "end" {
+			t.Fatalf("unexpected flow: %+v", flow)
+		}
+	}
+}
+
 func TestASTAnalyzer(t *testing.T) {
 	analyzer := NewASTAnalyzer()
 

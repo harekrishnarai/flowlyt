@@ -222,7 +222,7 @@ steps:
 **Remediation:**
 - Pin all actions to specific commit SHAs
 - Use tools like Dependabot to keep actions updated
-- For official actions, version tags are acceptable
+- Official and internal actions also need commit pins. A trusted publisher can still move a tag.
 
 #### `CONTINUE_ON_ERROR_CRITICAL_JOB`
 **What it detects:** Critical jobs that continue execution even when security checks fail.
@@ -829,9 +829,12 @@ normalisation treats `> run.sh` and `./run.sh` as the same file.
 **What it detects:** Attacker-controlled data written into a job output by one
 job, then executed by a dependent job.
 
-**Why it's critical:** Every other rule examines a single step or a single job.
-This attack shape is invisible to all of them, because **neither job is
-dangerous on its own**:
+Flowlyt follows named outputs through declared `needs` dependencies. It
+tracks static `echo` and common `printf` writes to `GITHUB_OUTPUT`, including
+values passed through environment variables. Dynamic output names, multiline
+delimiters and action internals are not resolved. Cycles retain local checks.
+
+**Why it's critical:** The unsafe behavior can depend on both jobs:
 
 - The first job only reads an issue title into an output. Reading untrusted
   input is not itself a vulnerability.
@@ -1002,6 +1005,8 @@ commonly encountered rules; this catalogue is the exhaustive reference.
 | `SELF_HOSTED_RUNNER_SECRETS_IN_RUN` † | HIGH | Secrets are directly used in run commands on self-hosted runner, potentially exposing them in process lists or logs |
 | `OVERPROVISIONED_SECRETS` | MEDIUM | Detects workflows with excessive secret access beyond requirements |
 | `SECRETS_OUTSIDE_ENV` | MEDIUM | Secret is substituted directly into a run script instead of being passed through env, exposing it to the command line |
+| `CHECKOUT_CREDENTIALS_PERSISTED` | LOW/INFO | Subsequent steps can use checkout credentials with write or unspecified permissions, custom authentication or explicit persistence. A final checkout is INFO only (`--min-severity INFO`); later artifact/cache uploads use the ArtiPACKED rule instead. |
+| `JOB_SECRET_WITHOUT_ENVIRONMENT` | LOW | A job uses a named secret other than `GITHUB_TOKEN` without a GitHub deployment environment. A step's `env:` does not provide an approval gate. |
 | `SECRET_IN_ENVIRONMENT` † | MEDIUM | Secret is directly exposed in environment variable, which may be logged or visible |
 
 #### Supply Chain
@@ -1021,6 +1026,8 @@ commonly encountered rules; this catalogue is the exhaustive reference.
 | `ARCHIVED_ACTION_SOURCE` 🌐 | MEDIUM | Workflow depends on an action whose repository is archived and therefore can no longer receive security fixes |
 | `ARTIPACKED_VULNERABILITY` | MEDIUM | Detects vulnerabilities in artifact creation and packaging processes |
 | `CACHE_RESTORE_KEYS_TOO_BROAD` | MEDIUM | Broad restore-keys without content hash enables cache poisoning from PR branches |
+| `RELEASE_CACHE_POISONING` | MEDIUM | A cache can be restored before publication or a build with registry credentials in the same job. This does not establish that cache contents were poisoned. |
+| `UNSAFE_PR_CHECKOUT` | MEDIUM | `actions/checkout` explicitly allows unsafe PR checkout. The setting alone is not evidence of code execution. |
 | `DEPRECATED_ACTION` | MEDIUM | Detects usage of deprecated action versions |
 | `INSECURE_URL_SCHEME` | MEDIUM | Workflow retrieves a resource over plaintext HTTP, allowing a network attacker to tamper with the response |
 | `MISSING_DEPENDENCY_REVIEW` † | MEDIUM | Pull request workflow lacks dependency review which can detect malicious dependencies |
@@ -1044,6 +1051,7 @@ commonly encountered rules; this catalogue is the exhaustive reference.
 | `PULL_REQUEST_TARGET_CHECKOUT_RISK` † | CRITICAL | pull_request_target workflow checks out untrusted code from pull request head |
 | `SELF_HOSTED_RUNNER_PR_EXPOSURE` † | CRITICAL | Self-hosted runners are exposed to pull requests in a public repository, allowing potential code execution from forks |
 | `SELF_HOSTED_RUNNER_SECURITY` | CRITICAL | Detects security risks with self-hosted runners, especially in pull request workflows |
+| `SELF_HOSTED_RUNNER_POLICY` | LOW | A job selects a self-hosted runner outside the untrusted-trigger checks. Verify isolation and runner cleanup. |
 | `SELF_HOSTED_RUNNER_WRITE_ALL` † | CRITICAL | Self-hosted runner has write-all permissions, creating excessive privilege risk |
 | `SELF_HOSTED_RUNNER_ADMIN_PRIVILEGES` † | HIGH | Self-hosted runner step uses administrative privileges, increasing security risk |
 | `SELF_HOSTED_RUNNER_ISSUE_EXPOSURE` † | HIGH | Self-hosted runners can be triggered by issue events in a public repository, allowing potential abuse |
@@ -1091,6 +1099,7 @@ commonly encountered rules; this catalogue is the exhaustive reference.
 
 | Rule ID | Severity | Detects |
 |---------|----------|---------|
+| `DEBUG_CONFIGURATION` | LOW | `ACTIONS_STEP_DEBUG` or `ACTIONS_RUNNER_DEBUG` is set to true in workflow, job or step `env:`. Actual diagnostics depend on GitHub settings and rerun options. |
 | `DEBUG_ARTIFACTS_UPLOAD` | INFO | Detects workflows that upload artifacts for debugging purposes |
 | `AST_SENSITIVE_DATA_FLOW` † | CRITICAL/HIGH/MEDIUM | A secret or other sensitive value flows to a network, log, or untrusted sink |
 
@@ -1260,15 +1269,15 @@ the corresponding sections of the catalogue above):
 
 | Category | Rules | Description | Example |
 |----------|------:|-------------|---------|
-| `SUPPLY_CHAIN` | 28 | Third-party actions, images, packages, and pinning | `UNPINNED_ACTION`, `REF_VERSION_MISMATCH` |
+| `SUPPLY_CHAIN` | 30 | Third-party actions, images, packages, and pinning | `UNPINNED_ACTION`, `REF_VERSION_MISMATCH` |
 | `INJECTION_ATTACK` | 20 | Untrusted input reaching an execution sink | `SHELL_INJECTION`, `HEREDOC_INJECTION` |
-| `ACCESS_CONTROL` | 15 | Permissions, triggers, and runner exposure | `BROAD_PERMISSIONS`, `SELF_HOSTED_RUNNER_PR_EXPOSURE` |
-| `SECRET_EXPOSURE` | 14 | Secret and credential handling | `HARDCODED_SECRET`, `SECRETS_OUTSIDE_ENV` |
+| `ACCESS_CONTROL` | 16 | Permissions, triggers, and runner exposure | `BROAD_PERMISSIONS`, `SELF_HOSTED_RUNNER_PR_EXPOSURE` |
+| `SECRET_EXPOSURE` | 16 | Secret and credential handling | `HARDCODED_SECRET`, `SECRETS_OUTSIDE_ENV` |
 | `MISCONFIGURATION` | 12 | Hazardous or missing settings | `CONCURRENCY_LIMITS_MISSING`, `MISFEATURE` |
 | `MALICIOUS_PATTERN` | 7 | Known-malicious code patterns and covert channels | `MALICIOUS_CURL_PIPE_BASH`, `DNS_EXFILTRATION` |
 | `PRIVILEGE_ESCALATION` | 4 | Token and privilege scope | `GITHUB_APP_TOKEN_MISUSE` |
 | `SHELL_OBFUSCATION` | 4 | Deliberately obscured shell commands | `SHELL_OBFUSCATION`, `SHELL_EVAL_USAGE` |
-| `DATA_EXPOSURE` | 2 | Sensitive data reaching an observable sink | `AST_SENSITIVE_DATA_FLOW` |
+| `DATA_EXPOSURE` | 3 | Sensitive data reaching an observable sink | `AST_SENSITIVE_DATA_FLOW` |
 | `POLICY_VIOLATION` | 1 | Organizational policy enforcement | `FORBIDDEN_USES` |
 
 The 6 GitLab and 2 Dependabot rules are listed separately in the catalogue and

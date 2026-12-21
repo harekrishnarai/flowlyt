@@ -61,9 +61,9 @@ func TestAnalyze(t *testing.T) {
 			want:    []wantFinding{{taint.RuleContextToRun, 8, 20}},
 		},
 		{
-			name:    "context to env",
+			name:    "context to shell evaluation through env",
 			fixture: "testdata/vulnerable/context-to-env.yml",
-			want:    []wantFinding{{taint.RuleContextToEnv, 9, 18}},
+			want:    []wantFinding{{taint.RuleContextToEnv, 10, 14}},
 		},
 		{
 			name:    "context to with",
@@ -71,12 +71,9 @@ func TestAnalyze(t *testing.T) {
 			want:    []wantFinding{{taint.RuleContextToWith, 10, 18}},
 		},
 		{
-			name:    "env propagation",
+			name:    "job env propagation",
 			fixture: "testdata/vulnerable/env-propagation.yml",
-			want: []wantFinding{
-				{taint.RuleContextToEnv, 9, 18},
-				{taint.RuleContextToRun, 12, 20},
-			},
+			want:    []wantFinding{{taint.RuleContextToRun, 10, 20}},
 		},
 		{
 			name:    "step output propagation",
@@ -97,7 +94,12 @@ func TestAnalyze(t *testing.T) {
 			want:    []wantFinding{{taint.RuleContextToRun, 10, 17}},
 		},
 		{
-			name:    "toJSON sanitizer",
+			name:    "JSON encoding is not shell escaping",
+			fixture: "testdata/vulnerable/tojson.yml",
+			want:    []wantFinding{{taint.RuleContextToRun, 8, 20}},
+		},
+		{
+			name:    "JSON as data",
 			fixture: "testdata/safe/tojson.yml",
 		},
 		{
@@ -142,6 +144,214 @@ func TestAnalyze(t *testing.T) {
 	}
 }
 
+func TestTaintBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name, steps string
+		want        string
+	}{
+		{"quoted data", `- run: printf '%s' "$TITLE"`, ""},
+		{"literal", `- run: echo "${{ 'github.event.issue.title' }}"`, ""},
+		{"base commit", `- uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}`, ""},
+		{"mixed safe and unsafe", `- run: echo "${{ github.event.issue.number || inputs.name }}"`, taint.RuleContextToRun},
+		{"push commit ids", `- run: git diff ${{ github.event.before }} ${{ github.event.after }}`, ""},
+		{"payload property is not a commit id", `- run: echo "${{ github.event.client_payload.after }}"`, taint.RuleContextToRun},
+		{"bracket lookup", `- run: echo "${{ github['event']['issue'].title }}"`, taint.RuleContextToRun},
+		{"quoted braces", `- run: echo "${{ format('}}{0}', inputs.data) }}"`, taint.RuleContextToRun},
+		{"guard bypass", `- if: inputs.name == 'release' || success()
+        run: echo "${{ inputs.name }}"`, taint.RuleContextToRun},
+		{"step env does not leak", `- run: echo "$OTHER"
+        env:
+          OTHER: ${{ inputs.other }}
+      - run: echo "${{ env.OTHER }}"`, ""},
+		{"restore shadowed job env", `- run: echo "${{ env.TITLE }}"
+        env:
+          TITLE: constant
+      - run: echo "${{ env.TITLE }}"`, taint.RuleContextToRun},
+		{"runner file via local", `- run: |
+          text=$(printf '%s' "$TITLE")
+          echo "RESULT=$text" >> "$GITHUB_ENV"`, taint.RuleContextToEnv},
+		{"unrelated runner file write", `- run: |
+          echo "$TITLE"
+          echo "RESULT=constant" >> "$GITHUB_ENV"`, ""},
+		{"literal shell variable", `- run: eval '$TITLE'`, ""},
+		{"dynamic action inputs", `- uses: org/action@v1
+        with: ${{ fromJSON(inputs.options) }}`, taint.RuleContextToWith},
+		{"dynamic environment", `- run: echo done
+        env: ${{ fromJSON(inputs.variables) }}`, taint.RuleContextToEnv},
+		{"shell startup file", `- run: echo hello
+        env:
+          BASH_ENV: ${{ inputs.file }}`, taint.RuleContextToEnv},
+		{"local overwrite", `- run: |
+          foo=$TITLE
+          foo=constant
+          eval "$foo"`, ""},
+		{"same command in different scopes", `- run: eval "$LOCAL"
+      - run: eval "$LOCAL"
+        env:
+          LOCAL: ${{ inputs.text }}`, taint.RuleContextToEnv},
+		{"safe sibling output", `- id: produce
+        run: |
+          echo "secret=$TITLE" >> "$GITHUB_OUTPUT"
+          echo "result=clean" >> "$GITHUB_OUTPUT"
+      - run: echo "${{ steps.produce.outputs.result }}"`, ""},
+		{"unrelated command on same line", `- id: write
+        run: echo "$TITLE"; echo "a=constant" >> "$GITHUB_OUTPUT"
+      - run: echo "${{ steps.write.outputs.a }}"`, ""},
+		{"printf name and value pairs", `- id: write
+        run: printf '%s=%s\n' version stable body "$TITLE" >> "$GITHUB_OUTPUT"
+      - run: echo "${{ steps.write.outputs.version }} ${{ steps.write.outputs.body }}"`, taint.RuleContextToRun},
+		{"adjacent digest", `- id: write
+        run: echo "body=$TITLE${{ hashFiles(inputs.path) }}" >> "$GITHUB_OUTPUT"
+      - run: echo "${{ steps.write.outputs.body }}"`, taint.RuleContextToRun},
+		{"grouped output", `- id: write
+        run: |
+          { echo "a=constant"; echo "b=$TITLE"; } >> "$GITHUB_OUTPUT"
+      - run: echo "${{ steps.write.outputs.a }} ${{ steps.write.outputs.b }}"`, taint.RuleContextToRun},
+		{"runner output", `- id: produce
+        run: echo "RESULT=$TITLE" >> "$GITHUB_OUTPUT"
+      - run: echo "${{ steps.produce.outputs.RESULT }}"`, taint.RuleContextToRun},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := `on: issues
+jobs:
+  example:
+    runs-on: ubuntu-latest
+    env:
+      TITLE: ${{ github.event.issue.title }}
+    steps:
+      ` + tc.steps + "\n"
+			wf := parser.WorkflowFile{Path: "scope.yml", Content: []byte(input)}
+			if err := parser.ParseWorkflowYAML(&wf); err != nil {
+				t.Fatal(err)
+			}
+			got := taint.Analyze(wf)
+			if tc.want == "" && len(got) == 0 {
+				return
+			}
+			if len(got) != 1 || got[0].RuleID != tc.want || got[0].LineNumber < 8 {
+				t.Fatalf("want %q at sink, got %+v", tc.want, got)
+			}
+			if tc.name == "same command in different scopes" && got[0].LineNumber != 9 {
+				t.Fatalf("wrong step: %+v", got[0])
+			}
+		})
+	}
+}
+
+func analyzeJobs(t *testing.T, jobs string) parser.WorkflowFile {
+	t.Helper()
+	wf := parser.WorkflowFile{Path: "jobs.yml", Content: []byte("on: issues\njobs:\n" + jobs)}
+	if err := parser.ParseWorkflowYAML(&wf); err != nil {
+		t.Fatal(err)
+	}
+	return wf
+}
+
+func TestNamedJobOutputs(t *testing.T) {
+	wf := analyzeJobs(t, `  consume:
+    needs: [relay]
+    env:
+      COMMAND: ${{ needs.relay.outputs.script }}
+    steps:
+      - run: echo "$COMMAND"
+      - run: eval "$COMMAND"
+        env:
+          COMMAND: safe
+      - run: eval "$COMMAND"
+      - run: echo "${{ needs.relay.outputs.safe }} ${{ needs.collect.outputs.data }}"
+      - uses: example/tool@v1
+        with:
+          data: ${{ needs['relay'].outputs['script'] }}
+  relay:
+    needs: collect
+    outputs:
+      script: ${{ steps.fwd.outputs.code }}
+      safe: ${{ steps.fwd.outputs.version }}
+    steps:
+      - id: fwd
+        env:
+          VALUE: ${{ needs.collect.outputs.data }}
+        run: |
+          copy=$(printf '%s' "$VALUE")
+          printf '%s\n' "code=$copy" 'version=1' >> "$GITHUB_OUTPUT"
+  collect:
+    outputs:
+      data: ${{ steps.write.outputs.text }}
+    steps:
+      - id: write
+        env:
+          BODY: ${{ github.event.issue.body }}
+        run: printf 'text=%s\n' "$BODY" >> "${GITHUB_OUTPUT}"
+`)
+	got := taint.Analyze(wf)
+	if len(got) != 2 || got[0].RuleID != taint.RuleContextToEnv || got[0].LineNumber != 12 ||
+		got[1].RuleID != taint.RuleContextToWith || got[1].YAMLPath != "jobs.consume.steps[4].with.data" {
+		t.Fatalf("want only restored env evaluation and forwarded action input, got %+v", got)
+	}
+}
+
+func TestJobOutputBoundaries(t *testing.T) {
+	wf := analyzeJobs(t, `  source:
+    outputs:
+      data: ${{ inputs.value }}
+      digest: ${{ hashFiles(inputs.value) }}
+  consumer:
+    needs: source
+    steps:
+      - if: needs.source.outputs.data == 'release'
+        run: echo "${{ needs.source.outputs.data }}"
+      - run: echo "${{ needs.source.outputs.digest }} ${{ needs.source.outputs.absent }}"
+      - run: echo "${{ needs.source.outputs.data }}"
+  unrelated:
+    needs: nonexistent
+    steps:
+      - run: echo "${{ needs.source.outputs.data }}"
+  cycle:
+    needs: [cycle, source]
+    steps:
+      - run: echo "${{ needs.source.outputs.data }}"
+      - run: echo "${{ inputs.value }}"
+`)
+	got := taint.Analyze(wf)
+	if len(got) != 2 || got[0].YAMLPath != "jobs.consumer.steps[2].run" || got[1].YAMLPath != "jobs.cycle.steps[1].run" {
+		t.Fatalf("want only unguarded consumer and local cycle finding, got %+v", got)
+	}
+}
+
+func TestDedupeCrossJobSinks(t *testing.T) {
+	wf := analyzeJobs(t, `  source:
+    outputs:
+      data: ${{ steps.produce.outputs.data }}
+      clean: ${{ steps.produce.outputs.clean }}
+    steps:
+      - id: produce
+        run: |
+          echo "data=${{ github.event.issue.title }}" >> "$GITHUB_OUTPUT"
+          echo "clean=literal" >> "$GITHUB_OUTPUT"
+  publish:
+    needs: source
+    steps:
+      - run: echo "${{ toJSON(needs.source.outputs.data) }} ${{ inputs.other }} ${{ needs.source.outputs.clean }}"
+      - run: eval "$TITLE"
+        env:
+          TITLE: ${{ needs.source.outputs.data }}
+  message:
+    needs: source
+    steps:
+      - uses: example/tool@v1
+        with:
+          data: ${{ needs.source.outputs.data }}
+`)
+	existing := rules.CheckCrossJobTaint(wf)
+	got := taint.Dedupe(taint.Analyze(wf), existing)
+	if len(got) != 3 || got[0].JobName != "source" || got[1].Evidence != "${{ inputs.other }}" ||
+		got[2].RuleID != taint.RuleContextToEnv || got[2].StepName != "Step 2" {
+		t.Fatalf("want producer, independent interpolation and shell eval; got %+v (existing %+v)", got, existing)
+	}
+}
+
 func TestDedupeAgainstInjectionVulnerability(t *testing.T) {
 	workflow := loadFixture(t, "testdata/vulnerable/context-to-run.yml")
 	findings := taint.Analyze(workflow)
@@ -164,11 +374,23 @@ func TestDedupeAgainstInjectionVulnerability(t *testing.T) {
 		existing := []rules.Finding{{
 			RuleID:     "INJECTION_VULNERABILITY",
 			FilePath:   findings[0].FilePath,
-			LineNumber: 1,
+			JobName:    findings[0].JobName,
+			StepName:   findings[0].StepName,
+			LineNumber: findings[0].LineNumber - 1,
 			Evidence:   "echo \"${{ github.event.pull_request.title }}\"",
 		}}
 		if got := taint.Dedupe(findings, existing); len(got) != 0 {
 			t.Fatalf("got %d findings, want 0: %+v", len(got), got)
+		}
+	})
+
+	t.Run("same expression in a different step", func(t *testing.T) {
+		other := findings[0]
+		other.RuleID = "INJECTION_VULNERABILITY"
+		other.LineNumber += 3
+		other.StepName = "another step"
+		if got := taint.Dedupe(findings, []rules.Finding{other}); len(got) != 1 {
+			t.Fatal("dropped a distinct sink")
 		}
 	})
 

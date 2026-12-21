@@ -415,6 +415,24 @@ func StandardRules() []Rule {
 			Check:       checkInjectionVulnerabilities,
 		},
 		{
+			ID:          "UNSAFE_PR_CHECKOUT",
+			Name:        "Unsafe PR Checkout Allowed",
+			Description: "Checkout opts out of fork protection on privileged triggers",
+			Severity:    Medium,
+			Category:    SupplyChain,
+			Platform:    PlatformGitHub,
+			Check:       checkUnsafeCheckout,
+		},
+		{
+			ID:          "CHECKOUT_CREDENTIALS_PERSISTED",
+			Name:        "Checkout Credentials Persisted",
+			Description: "Git credentials remain available to later steps without a known artifact exposure",
+			Severity:    Low,
+			Category:    SecretExposure,
+			Platform:    PlatformGitHub,
+			Check:       checkCheckoutPersistence,
+		},
+		{
 			ID:          "UNTRUSTED_CHECKOUT_EXECUTION",
 			Name:        "Code Execution After Untrusted Checkout",
 			Description: "Detects execution of commands after checking out untrusted code that could contain malicious scripts",
@@ -440,6 +458,15 @@ func StandardRules() []Rule {
 			Category:    InjectionAttack,
 			Platform:    PlatformGitHub, // GitHub Actions specific (github-script)
 			Check:       checkScriptInjectionVulnerabilities,
+		},
+		{
+			ID:          "SELF_HOSTED_RUNNER_POLICY",
+			Name:        "Self-Hosted Runner Policy",
+			Description: "A job selects a self-hosted runner outside the untrusted-trigger exposure checks",
+			Severity:    Low,
+			Category:    AccessControl,
+			Platform:    PlatformGitHub,
+			Check:       checkSelfHostedPolicy,
 		},
 		{
 			ID:          "SELF_HOSTED_RUNNER_SECURITY",
@@ -613,6 +640,15 @@ func StandardRules() []Rule {
 			Check:       checkRepoJacking,
 		},
 		{
+			ID:          "DEBUG_CONFIGURATION",
+			Name:        "Debug Flag in Workflow Environment",
+			Description: "Detects literal runner or step debug flags at workflow, job and step scope",
+			Severity:    Low,
+			Category:    DataExposure,
+			Platform:    PlatformGitHub,
+			Check:       checkDebugConfiguration,
+		},
+		{
 			ID:          "DEBUG_ARTIFACTS_UPLOAD",
 			Name:        "Debug Artifacts Upload",
 			Description: "Detects workflows that upload artifacts for debugging purposes",
@@ -640,7 +676,15 @@ func StandardRules() []Rule {
 			Check:       checkDebugOidcActions,
 		},
 
-		// Cache poisoning rules (CP-001 and CP-002 — each entry calls a distinct function)
+		{
+			ID:          "RELEASE_CACHE_POISONING",
+			Name:        "Cache Restore Before a Release Step",
+			Description: "A job can restore cached data before publication or a build with registry credentials",
+			Severity:    Medium,
+			Category:    SupplyChain,
+			Platform:    PlatformGitHub,
+			Check:       checkReleaseCachePoisoning,
+		},
 		{
 			ID:          "CACHE_RESTORE_KEYS_TOO_BROAD",
 			Name:        "Cache restore-keys Too Broad",
@@ -739,6 +783,15 @@ func StandardRules() []Rule {
 			Category:    PrivilegeEscalation,
 			Platform:    PlatformGitHub,
 			Check:       checkGitHubAppTokenMisuse,
+		},
+		{
+			ID:          "JOB_SECRET_WITHOUT_ENVIRONMENT",
+			Name:        "Secret Used Without a Job Environment",
+			Description: "A job references a non-default secret without a GitHub environment",
+			Severity:    Low,
+			Category:    SecretExposure,
+			Platform:    PlatformGitHub,
+			Check:       checkUnprotectedJobSecrets,
 		},
 		{
 			ID:          "SECRETS_OUTSIDE_ENV",
@@ -1210,6 +1263,13 @@ func CheckAllRules(workflow parser.WorkflowFile) []Finding {
 
 	// Supply chain vulnerabilities (includes advanced intelligence)
 	findings = append(findings, CheckSupplyChainVulnerabilities(workflow)...)
+
+	findings = append(findings, checkUnsafeCheckout(workflow)...)
+	findings = append(findings, checkCheckoutPersistence(workflow)...)
+	findings = append(findings, checkSelfHostedPolicy(workflow)...)
+	findings = append(findings, checkDebugConfiguration(workflow)...)
+	findings = append(findings, checkReleaseCachePoisoning(workflow)...)
+	findings = append(findings, checkUnprotectedJobSecrets(workflow)...)
 
 	// Phase 3: Self-hosted runner security and advanced privilege analysis
 	findings = append(findings, CheckSelfHostedRunnerSecurity(workflow)...)

@@ -25,7 +25,7 @@ jobs:
     steps:
       - run: echo hi
 `)
-	index := buildYAMLPathIndex(content)
+	index, _ := buildYAMLPathIndex(content)
 
 	tests := map[int]string{
 		1: "name",
@@ -41,11 +41,12 @@ jobs:
 	}
 }
 
-func TestMostSpecificPathLeavesTiesEmpty(t *testing.T) {
-	if got := mostSpecificPath(map[string]struct{}{"ab": {}, "cd": {}}); got != "" {
-		t.Errorf("tied paths = %q, want empty", got)
+func TestYAMLPathLeavesTiesEmpty(t *testing.T) {
+	index, lines := buildYAMLPathIndex([]byte("a: {ab: 1, cd: 2}\nb: {ab: 1, cd: 2, xyz: 3}\n"))
+	if lines["a.ab"] != 1 || lines["a.cd"] != 1 {
+		t.Errorf("lost inline paths: %v", lines)
 	}
-	if got := mostSpecificPath(map[string]struct{}{"a": {}, "a.b": {}}); got != "a.b" {
-		t.Errorf("path = %q, want a.b", got)
+	if index[1] != "" || index[2] != "b.xyz" {
+		t.Errorf("want no path for tied keys and the longest path for line 2, got %v", index)
 	}
 }

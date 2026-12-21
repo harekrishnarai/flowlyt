@@ -92,6 +92,7 @@ type Generator struct {
 	CLIStyle           string             // CLI style: "standard", "detailed", "compact", "boxed"
 	term               *terminal.Terminal // Intelligent terminal for xterm output
 	out                io.Writer          // Report destination (stdout by default)
+	sources            map[string][]string
 }
 
 // NewGenerator creates a new report generator
@@ -110,6 +111,7 @@ func NewGenerator(result ScanResult, format string, verbose bool, filePath strin
 
 // Generate creates and outputs the report in the specified format
 func (g *Generator) Generate() error {
+	defer func() { g.sources = nil }()
 	switch strings.ToLower(g.Format) {
 	case "cli":
 		return g.generateCLIReport()
@@ -303,7 +305,7 @@ func (g *Generator) printFindingCLI(w io.Writer, f rules.Finding) {
 // gutter, marking and highlighting the offending line. No-op when the source
 // cannot be read (e.g. line 0, or a cleaned-up clone).
 func (g *Generator) printSnippet(w io.Writer, f rules.Finding) {
-	ctx := buildCodeContext(f.FilePath, f.LineNumber)
+	ctx := g.buildCodeContext(f.FilePath, f.LineNumber)
 	if ctx == nil || len(ctx.Lines) == 0 {
 		return
 	}
@@ -451,7 +453,7 @@ func (g *Generator) generateJSONReport() error {
 	deduped := deduplicateFindings(g.Result.Findings, cleanFilePath)
 	enhancedFindings := make([]FindingReport, 0, len(deduped))
 	for _, f := range deduped {
-		codeContext := buildCodeContext(f.FilePath, f.LineNumber)
+		codeContext := g.buildCodeContext(f.FilePath, f.LineNumber)
 		f.FilePath = cleanFilePath(f.FilePath)
 		enhancedFindings = append(enhancedFindings, FindingReport{
 			Finding:     f,

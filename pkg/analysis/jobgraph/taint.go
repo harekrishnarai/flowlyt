@@ -18,9 +18,13 @@ package jobgraph
 
 import (
 	"fmt"
+	"iter"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
+
+	"mvdan.cc/sh/v3/syntax"
 
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 )
@@ -93,43 +97,84 @@ var untrustedContextPattern = regexp.MustCompile(`(?i)github\.(?:` +
 	`|event\.workflow_run\.(?:head_branch|head_commit|display_title)` +
 	`)`)
 
-// expressionPattern matches a GitHub Actions expression.
-var expressionPattern = regexp.MustCompile(`\$\{\{([^}]*)\}\}`)
+// SafeReference identifies typed values that cannot introduce shell syntax.
+func SafeReference(ref string) bool {
+	switch ref {
+	case "github.event.before", "github.event.after", "github.event.pull_request.base.sha",
+		"github.event.pull_request.number", "github.event.issue.number", "github.event.repository.name":
+		return true
+	}
+	return false
+}
 
-// needsOutputPattern matches a reference to an upstream job's output.
-var needsOutputPattern = regexp.MustCompile(`needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)`)
+// Track the actual chain, not every unrelated ancestor of the consumer.
+type carrier struct {
+	origin Origin
+	slot   Slot
+	prev   *carrier
+}
 
-// stepOutputPattern matches a reference to an earlier step's output.
-var stepOutputPattern = regexp.MustCompile(`steps\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)`)
-
-// githubOutputWritePattern matches a shell line appending to $GITHUB_OUTPUT,
-// capturing the output name being written.
-var githubOutputWritePattern = regexp.MustCompile(`([A-Za-z0-9_-]+)\s*=.*>>\s*"?\$\{?GITHUB_OUTPUT`)
+func (c *carrier) path(sink string) []string {
+	path := []string{sink}
+	for ; c != nil; c = c.prev {
+		path = append(path, c.slot.JobID)
+	}
+	slices.Reverse(path)
+	return path
+}
 
 // Analyzer performs cross-job taint propagation over a job graph.
 type Analyzer struct {
 	graph *Graph
-	// tainted maps a slot key to the origin that tainted it.
-	tainted map[string]Origin
 }
 
 // NewAnalyzer prepares an analyzer for a workflow's job graph.
 func NewAnalyzer(g *Graph) *Analyzer {
-	return &Analyzer{graph: g, tainted: map[string]Origin{}}
+	return &Analyzer{graph: g}
 }
 
 // Analyze propagates taint across the graph and returns the flows that reach a
 // dangerous sink in a different job from where they originated.
 //
-// Complexity is O(V + E + T), where T is the total size of the expressions and
-// scripts in the workflow: each job is visited once, in topological order.
+// Visit each job once. Only inspect a step if this job consumes a tainted
+// dependency or can publish an output to a downstream job.
 func (a *Analyzer) Analyze() []Flow {
 	var flows []Flow
-
+	outputs := make(Outputs[*carrier])
 	for _, jobID := range a.graph.TopologicalOrder() {
 		node := a.graph.Nodes[jobID]
-		flows = append(flows, a.analyzeJob(node)...)
-		a.recordJobOutputs(node)
+		needs := outputs.Needs(node)
+		publish := len(node.Dependents) != 0 && len(node.Job.Outputs) != 0
+		if len(needs) == 0 && !publish {
+			continue
+		}
+		scope := jobScope{id: jobID, needs: needs}
+		for i := range node.Job.Steps {
+			step := &node.Job.Steps[i]
+			write := publish && step.ID != "" && strings.Contains(step.Run, "GITHUB_OUTPUT") && strings.Contains(step.Run, "${{")
+			if len(needs) == 0 && !write {
+				continue
+			}
+			name := step.Name
+			if name == "" {
+				name = fmt.Sprintf("Step %d", i+1)
+			}
+			guard := GuardedReference(step.If)
+			if len(needs) != 0 {
+				flows = scope.appendFlows(flows, step, name, guard)
+			}
+			if write {
+				scope.recordStepOutputs(step, name, guard)
+			}
+		}
+		if publish {
+			for name, text := range node.Job.Outputs {
+				if c := scope.taintOfText("outputs", text, ""); c != nil {
+					slot := Slot{Kind: "job", JobID: jobID, Name: name}
+					outputs.Set(jobID, name, &carrier{origin: c.origin, slot: slot, prev: c.prev})
+				}
+			}
+		}
 	}
 
 	// Jobs in a dependency cycle are skipped by the topological order. They
@@ -144,120 +189,85 @@ func (a *Analyzer) Analyze() []Flow {
 	return flows
 }
 
-// analyzeJob examines one job: it records taint introduced by its own steps,
-// and reports where taint arriving from an upstream job reaches a sink.
-func (a *Analyzer) analyzeJob(node *Node) []Flow {
-	var flows []Flow
+type jobScope struct {
+	id    string
+	needs Outputs[*carrier]
+	steps map[string]*carrier
+}
 
-	for stepIdx, step := range node.Job.Steps {
-		stepName := step.Name
-		if stepName == "" {
-			stepName = fmt.Sprintf("Step %d", stepIdx+1)
-		}
-
-		// Every text the step evaluates: the script, its action inputs, and its
-		// environment.
-		texts := stepTexts(step)
-
-		// 1. Does this step consume taint that arrived from an upstream job?
-		for _, text := range texts.sinkTexts {
-			for _, ref := range needsOutputPattern.FindAllStringSubmatch(text.value, -1) {
-				slot := Slot{Kind: "job", JobID: ref[1], Name: ref[2]}
-				origin, ok := a.tainted[slot.String()]
-				if !ok {
-					continue
-				}
-				flows = append(flows, Flow{
-					Origin:         origin,
-					Carrier:        slot,
-					SinkJob:        node.ID,
-					SinkStep:       stepName,
-					SinkKind:       text.kind,
-					SinkExpression: ref[0],
-					Path:           append(a.graph.Ancestors(node.ID), node.ID),
-				})
+func (s *jobScope) appendFlows(flows []Flow, step *parser.Step, name, guard string) []Flow {
+	for _, text := range stepTexts(step) {
+		for raw, ref := range text.references() {
+			c, ok := s.needs.Lookup(ref)
+			if !ok || ref == guard {
+				continue
 			}
+			flows = append(flows, Flow{
+				Origin:         c.origin,
+				Carrier:        c.slot,
+				SinkJob:        s.id,
+				SinkStep:       name,
+				SinkKind:       text.kind,
+				SinkExpression: raw,
+				Path:           c.path(s.id),
+			})
 		}
-
-		// 2. Does this step introduce taint into a step output?
-		a.recordStepOutputs(node.ID, stepName, step, texts)
 	}
-
 	return flows
 }
 
-// recordStepOutputs marks step outputs written from untrusted data, so the
-// taint can be picked up by the job's outputs block.
-func (a *Analyzer) recordStepOutputs(jobID, stepName string, step parser.Step, texts stepText) {
-	if step.ID == "" || step.Run == "" {
-		return
-	}
-
-	for _, line := range strings.Split(step.Run, "\n") {
-		m := githubOutputWritePattern.FindStringSubmatch(line)
-		if m == nil {
-			continue
+func (s *jobScope) recordStepOutputs(step *parser.Step, name, guard string) {
+	WalkShell(step.Run, func(_ *syntax.Stmt, call *syntax.CallExpr, target string) {
+		if target != "$GITHUB_OUTPUT" && target != "${GITHUB_OUTPUT}" {
+			return
 		}
-		outputName := m[1]
-
-		// The written value is tainted if the line interpolates an untrusted
-		// expression, or if it reuses a value already known to be tainted.
-		origin, tainted := a.taintOfText(jobID, stepName, line)
-		if !tainted {
-			continue
+		for key, word := range OutputWords(step.Run, call) {
+			value := step.Run[word.Pos().Offset():word.End().Offset()]
+			if c := s.taintOfText(name, value, guard); c != nil {
+				if s.steps == nil {
+					s.steps = make(map[string]*carrier)
+				}
+				s.steps[strings.ToLower("steps."+step.ID+".outputs."+key)] = c
+			}
 		}
-		slot := Slot{Kind: "step", JobID: jobID, StepID: step.ID, Name: outputName}
-		a.tainted[slot.String()] = origin
-	}
-
-	// A step that passes untrusted data through an action which sets outputs is
-	// not modeled: without the action's own definition there is no way to know
-	// which output carries the value. Resolving composite actions would close
-	// this gap.
-	_ = texts
+	})
 }
 
-// recordJobOutputs promotes tainted step outputs into job outputs, which is how
-// data becomes visible to dependent jobs.
-func (a *Analyzer) recordJobOutputs(node *Node) {
-	for name, expr := range node.Job.Outputs {
-		origin, tainted := a.taintOfText(node.ID, "outputs", expr)
-		if !tainted {
-			continue
+func (text taggedText) references() iter.Seq2[string, string] {
+	return func(yield func(string, string) bool) {
+		if !strings.Contains(text.value, "${{") {
+			// if: alone allows expressions without delimiters.
+			if text.kind == "condition" {
+				References(text.value)(yield)
+			}
+			return
 		}
-		slot := Slot{Kind: "job", JobID: node.ID, Name: name}
-		a.tainted[slot.String()] = origin
+		for _, span := range ExpressionSpans(text.value) {
+			for raw, ref := range References(text.value[span[0]:span[1]]) {
+				if !yield(raw, ref) {
+					return
+				}
+			}
+		}
 	}
 }
 
-// taintOfText reports whether a text is tainted, either because it interpolates
-// an untrusted context directly or because it references an already-tainted
-// step or job output.
-func (a *Analyzer) taintOfText(jobID, stepName, text string) (Origin, bool) {
-	if m := untrustedContextPattern.FindString(text); m != "" {
-		return Origin{JobID: jobID, StepName: stepName, Expression: m}, true
-	}
-
-	for _, ref := range stepOutputPattern.FindAllStringSubmatch(text, -1) {
-		slot := Slot{Kind: "step", JobID: jobID, StepID: ref[1], Name: ref[2]}
-		if origin, ok := a.tainted[slot.String()]; ok {
-			return origin, true
+func (s *jobScope) taintOfText(step, text, guard string) *carrier {
+	for raw, ref := range (taggedText{value: text}).references() {
+		if ref == guard || SafeReference(ref) {
+			continue
+		}
+		if strings.HasPrefix(ref, "inputs.") || strings.HasPrefix(ref, "github.") && HasUntrustedExpression(ref) {
+			return &carrier{origin: Origin{JobID: s.id, StepName: step, Expression: raw}}
+		}
+		if c := s.steps[ref]; c != nil {
+			return c
+		}
+		if c, ok := s.needs.Lookup(ref); ok {
+			return &carrier{origin: c.origin, prev: c}
 		}
 	}
-
-	for _, ref := range needsOutputPattern.FindAllStringSubmatch(text, -1) {
-		slot := Slot{Kind: "job", JobID: ref[1], Name: ref[2]}
-		if origin, ok := a.tainted[slot.String()]; ok {
-			return origin, true
-		}
-	}
-
-	return Origin{}, false
-}
-
-// stepText groups the texts of a step by how the value would be used.
-type stepText struct {
-	sinkTexts []taggedText
+	return nil
 }
 
 type taggedText struct {
@@ -271,26 +281,27 @@ type taggedText struct {
 // A value referenced in `env:` is only dangerous once the script uses it, and
 // the script is scanned anyway, so env is not treated as a sink on its own —
 // that is the documented safe way to pass untrusted data.
-func stepTexts(step parser.Step) stepText {
-	var st stepText
-
-	if step.Run != "" {
-		st.sinkTexts = append(st.sinkTexts, taggedText{kind: "run script", value: step.Run})
+func stepTexts(step *parser.Step) []taggedText {
+	var texts []taggedText
+	if strings.Contains(step.Run, "${{") {
+		texts = append(texts, taggedText{kind: "run script", value: step.Run})
 	}
 	for name, raw := range step.With {
-		if s, ok := raw.(string); ok && s != "" {
-			st.sinkTexts = append(st.sinkTexts, taggedText{
+		if s, ok := raw.(string); ok && strings.Contains(s, "${{") {
+			texts = append(texts, taggedText{
 				kind:  fmt.Sprintf("action input `%s`", name),
 				value: s,
 			})
 		}
 	}
 	if step.If != "" {
-		st.sinkTexts = append(st.sinkTexts, taggedText{kind: "condition", value: step.If})
+		texts = append(texts, taggedText{kind: "condition", value: step.If})
 	}
 
-	sort.SliceStable(st.sinkTexts, func(i, j int) bool { return st.sinkTexts[i].kind < st.sinkTexts[j].kind })
-	return st
+	if len(texts) > 1 {
+		sort.SliceStable(texts, func(i, j int) bool { return texts[i].kind < texts[j].kind })
+	}
+	return texts
 }
 
 // HasUntrustedExpression reports whether a text interpolates an
@@ -303,8 +314,8 @@ func HasUntrustedExpression(text string) bool {
 // that need to inspect them individually.
 func ExpressionsIn(text string) []string {
 	var out []string
-	for _, m := range expressionPattern.FindAllStringSubmatch(text, -1) {
-		out = append(out, strings.TrimSpace(m[1]))
+	for _, span := range ExpressionSpans(text) {
+		out = append(out, strings.TrimSpace(text[span[0]+3:span[1]-2]))
 	}
 	return out
 }

@@ -25,153 +25,54 @@ import (
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 )
 
-// checkUnsoundCondition detects logic vulnerabilities in workflow conditions
 func checkUnsoundCondition(workflow parser.WorkflowFile) []Finding {
-	var findings []Finding
-	lineMapper := linenum.NewLineMapper(workflow.Content)
-
-	for jobName, job := range workflow.Workflow.Jobs {
-		// Check job-level conditions
-		if job.If != "" {
-			if hasUnsoundLogic(job.If) {
-				pattern := linenum.FindPattern{
-					Key:   "if",
-					Value: job.If,
-				}
-				lineResult := lineMapper.FindLineNumber(pattern)
-				lineNumber := 0
-				if lineResult != nil {
-					lineNumber = lineResult.LineNumber
-				}
-
-				findings = append(findings, Finding{
-					RuleID:      "UNSOUND_CONDITION",
-					RuleName:    "Unsound Condition Logic",
-					Description: "Job condition contains potentially vulnerable logic patterns",
-					Severity:    High,
-					Category:    InjectionAttack,
-					FilePath:    workflow.Path,
-					JobName:     jobName,
-					StepName:    "job_condition",
-					Evidence:    job.If,
-					Remediation: "Review condition logic for potential bypasses or injection vulnerabilities",
-					LineNumber:  lineNumber,
-				})
-			}
-		}
-
-		// Check step-level conditions
-		for stepIdx, step := range job.Steps {
-			if step.If != "" {
-				stepName := step.Name
-				if stepName == "" {
-					stepName = fmt.Sprintf("Step %d", stepIdx+1)
-				}
-
-				if hasUnsoundLogic(step.If) {
-					pattern := linenum.FindPattern{
-						Key:   "if",
-						Value: step.If,
-					}
-					lineResult := lineMapper.FindLineNumber(pattern)
-					lineNumber := 0
-					if lineResult != nil {
-						lineNumber = lineResult.LineNumber
-					}
-
-					findings = append(findings, Finding{
-						RuleID:      "UNSOUND_CONDITION",
-						RuleName:    "Unsound Condition Logic",
-						Description: "Step condition contains potentially vulnerable logic patterns",
-						Severity:    High,
-						Category:    InjectionAttack,
-						FilePath:    workflow.Path,
-						JobName:     jobName,
-						StepName:    stepName,
-						Evidence:    step.If,
-						Remediation: "Review condition logic for potential bypasses or injection vulnerabilities",
-						LineNumber:  lineNumber,
-					})
-				}
-			}
-		}
-	}
-
-	return findings
+	return checkConditions(workflow, hasUnsoundLogic, Finding{
+		RuleID: "UNSOUND_CONDITION", RuleName: "Unsound Condition Logic",
+		Description: " condition contains potentially vulnerable logic patterns",
+		Remediation: "Review condition logic for potential bypasses or injection vulnerabilities",
+	})
 }
 
-// checkUnsoundContains detects vulnerable contains() expressions
 func checkUnsoundContains(workflow parser.WorkflowFile) []Finding {
+	return checkConditions(workflow, hasVulnerableContains, Finding{
+		RuleID: "UNSOUND_CONTAINS", RuleName: "Unsound Contains Logic",
+		Description: " condition uses contains() in a way that can be bypassed",
+		Remediation: "Use exact string matching or startsWith() instead of contains() for security checks",
+	})
+}
+
+func checkConditions(workflow parser.WorkflowFile, matches func(string) bool, base Finding) []Finding {
 	var findings []Finding
-	lineMapper := linenum.NewLineMapper(workflow.Content)
-
-	for jobName, job := range workflow.Workflow.Jobs {
-		// Check job-level conditions for contains()
-		if job.If != "" && strings.Contains(job.If, "contains(") {
-			if hasVulnerableContains(job.If) {
-				pattern := linenum.FindPattern{
-					Key:   "if",
-					Value: job.If,
-				}
-				lineResult := lineMapper.FindLineNumber(pattern)
-				lineNumber := 0
-				if lineResult != nil {
-					lineNumber = lineResult.LineNumber
-				}
-
-				findings = append(findings, Finding{
-					RuleID:      "UNSOUND_CONTAINS",
-					RuleName:    "Unsound Contains Logic",
-					Description: "Job condition uses contains() in a way that can be bypassed",
-					Severity:    High,
-					Category:    InjectionAttack,
-					FilePath:    workflow.Path,
-					JobName:     jobName,
-					StepName:    "job_condition",
-					Evidence:    job.If,
-					Remediation: "Use exact string matching or startsWith() instead of contains() for security checks",
-					LineNumber:  lineNumber,
-				})
+	var mapper *linenum.LineMapper
+	base.Severity, base.Category, base.FilePath = High, InjectionAttack, workflow.Path
+	for name, job := range workflow.Workflow.Jobs {
+		check := func(condition, step string, index int) {
+			if condition == "" || !matches(condition) {
+				return
 			}
+			f := base
+			f.JobName, f.StepName, f.Evidence = name, step, condition
+			if index < 0 {
+				f.Description = "Job" + base.Description
+			} else {
+				f.Description = "Step" + base.Description
+				if step == "" {
+					f.StepName = fmt.Sprintf("Step %d", index+1)
+				}
+			}
+			if mapper == nil {
+				mapper = linenum.NewLineMapper(workflow.Content)
+			}
+			if loc := mapper.FindLineNumber(linenum.FindPattern{Key: "if", Value: condition}); loc != nil {
+				f.LineNumber = loc.LineNumber
+			}
+			findings = append(findings, f)
 		}
-
-		// Check step-level conditions for contains()
-		for stepIdx, step := range job.Steps {
-			if step.If != "" && strings.Contains(step.If, "contains(") {
-				stepName := step.Name
-				if stepName == "" {
-					stepName = fmt.Sprintf("Step %d", stepIdx+1)
-				}
-
-				if hasVulnerableContains(step.If) {
-					pattern := linenum.FindPattern{
-						Key:   "if",
-						Value: step.If,
-					}
-					lineResult := lineMapper.FindLineNumber(pattern)
-					lineNumber := 0
-					if lineResult != nil {
-						lineNumber = lineResult.LineNumber
-					}
-
-					findings = append(findings, Finding{
-						RuleID:      "UNSOUND_CONTAINS",
-						RuleName:    "Unsound Contains Logic",
-						Description: "Step condition uses contains() in a way that can be bypassed",
-						Severity:    High,
-						Category:    InjectionAttack,
-						FilePath:    workflow.Path,
-						JobName:     jobName,
-						StepName:    stepName,
-						Evidence:    step.If,
-						Remediation: "Use exact string matching or startsWith() instead of contains() for security checks",
-						LineNumber:  lineNumber,
-					})
-				}
-			}
+		check(job.If, "job_condition", -1)
+		for i, step := range job.Steps {
+			check(step.If, step.Name, i)
 		}
 	}
-
 	return findings
 }
 
@@ -198,24 +99,15 @@ func hasUnsoundLogic(condition string) bool {
 	return false
 }
 
-// vulnerableContainsPatterns are compiled once; see unsoundLogicPatterns.
-//
-// github.ref is intentionally excluded: ref-based conditions (e.g. contains(github.ref, 'l10n'))
-// are almost always branch/environment filters, not security gates. Flagging them produces
-// high false-positive rates. Note: pull_request_target workflows where an attacker controls the
-// source branch ref are covered by the dedicated INSECURE_PULL_REQUEST_TARGET rule instead.
-var vulnerableContainsPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)contains\(.*github\.event.*,\s*'[^']*'\)`),      // Contains with event data (user-controlled)
-	regexp.MustCompile(`(?i)contains\(.*github\.actor.*,\s*'[^']*'\)`),      // Contains with actor (spoofable username)
-	regexp.MustCompile(`(?i)contains\(.*steps\..*\.outputs.*,\s*'[^']*'\)`), // Contains with step outputs (taint source)
-}
+// Object filters (labels.*.name) produce arrays: contains checks membership,
+// not substrings. Match each call separately, never across adjacent predicates.
+var containsCall = regexp.MustCompile(`(?i)\bcontains\s*\(\s*((?:github\.(?:actor|event)|steps\.[\w-]+\.outputs)(?:\.[\w*-]+)*)\s*,\s*'(?:[^']|'')*'\s*\)`)
 
 func hasVulnerableContains(condition string) bool {
-	for _, re := range vulnerableContainsPatterns {
-		if re.MatchString(condition) {
+	for _, call := range containsCall.FindAllStringSubmatch(condition, -1) {
+		if !strings.Contains(call[1], ".*") {
 			return true
 		}
 	}
-
 	return false
 }

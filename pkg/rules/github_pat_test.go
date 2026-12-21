@@ -40,7 +40,7 @@ func TestFineGrainedPAT_HasDedicatedPattern(t *testing.T) {
 // The prefix is specific enough that the length is matched permissively, so
 // tokens of differing lengths are still caught.
 func TestFineGrainedPAT_LengthIsPermissive(t *testing.T) {
-	var pat *secretPattern
+	var pat *anchoredPattern
 	for i := range hardcodedSecretPatterns {
 		if strings.Contains(hardcodedSecretPatterns[i].re.String(), "github_pat_") {
 			pat = &hardcodedSecretPatterns[i]

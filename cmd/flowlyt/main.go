@@ -24,6 +24,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -1401,8 +1402,13 @@ func scan(c *cli.Context, outputFormat, outputFile string) error {
 		policyEngine = policies.NewPolicyEngine(policyFiles)
 	}
 
-	// Run analysis on all workflows
+	// AST construction reads immutable workflow bytes and is independent of
+	// the rule engine. Join it before consuming results, including on error.
+	var astInsights map[string]*astutil.Insight
+	var astWork sync.WaitGroup
+	astWork.Go(func() { astInsights = astutil.CollectInsights(workflowFiles) })
 	allFindings, err = runAnalysis(c, workflowFiles, standardRules, policyEngine, cfg, repoURL)
+	astWork.Wait()
 	if err != nil {
 		return err
 	}
@@ -1441,7 +1447,6 @@ func scan(c *cli.Context, outputFormat, outputFile string) error {
 		allFindings = append(allFindings, agentFindings...)
 	}
 
-	astInsights := astutil.CollectInsights(workflowFiles)
 	astStats := &astutil.Stats{}
 
 	if len(astInsights) > 0 {

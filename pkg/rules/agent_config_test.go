@@ -102,10 +102,8 @@ func TestAgentConfigRulesOnFixtures(t *testing.T) {
 	}
 }
 
-// The official reference servers are published under the MCP project's own
-// scope and run locally over stdio. They must not be reported as unpinned
-// third-party code or as an insecure remote connection.
-func TestAgentConfigOfficialMCPServerIsClean(t *testing.T) {
+// A known publisher is not a version pin. Local stdio is not an insecure remote.
+func TestOfficialServerWithoutVersionIsUnpinned(t *testing.T) {
 	manifest := []byte(`{
   "mcpServers": {
     "files": {
@@ -115,8 +113,8 @@ func TestAgentConfigOfficialMCPServerIsClean(t *testing.T) {
     }
   }
 }`)
-	if got := agentRuleIDs(t, ".mcp.json", manifest); len(got) != 0 {
-		t.Errorf("official MCP filesystem server: rule IDs = %v, want none", got)
+	if got := agentRuleIDs(t, ".mcp.json", manifest); !reflect.DeepEqual(got, []string{"MCP_UNPINNED_SERVER"}) {
+		t.Errorf("official MCP filesystem server: rule IDs = %v, want only MCP_UNPINNED_SERVER", got)
 	}
 }
 
@@ -174,7 +172,7 @@ func TestUnpinnedLaunch(t *testing.T) {
 		{"npx without version", agentconfig.Server{Command: "npx", Args: []string{"-y", "some-server"}}, "some-server", true},
 		{"npx latest tag", agentconfig.Server{Command: "npx", Args: []string{"-y", "evil-server@latest"}}, "evil-server@latest", true},
 		{"npx pinned", agentconfig.Server{Command: "npx", Args: []string{"-y", "some-server@1.2.3"}}, "some-server@1.2.3", false},
-		{"npx official MCP server unpinned", agentconfig.Server{Command: "npx", Args: []string{"@modelcontextprotocol/server-filesystem"}}, "@modelcontextprotocol/server-filesystem", false},
+		{"npx official MCP server unpinned", agentconfig.Server{Command: "npx", Args: []string{"@modelcontextprotocol/server-filesystem"}}, "@modelcontextprotocol/server-filesystem", true},
 		{"npx scoped pinned", agentconfig.Server{Command: "npx", Args: []string{"@modelcontextprotocol/server-filesystem@0.6.2"}}, "@modelcontextprotocol/server-filesystem@0.6.2", false},
 		{"uvx python style pin", agentconfig.Server{Command: "uvx", Args: []string{"some-server==1.2.3"}}, "some-server==1.2.3", false},
 		{"npm exec unpinned", agentconfig.Server{Command: "npm", Args: []string{"exec", "--", "some-server"}}, "some-server", true},

@@ -58,6 +58,30 @@ func TestFindWorkflows(t *testing.T) {
 	}
 }
 
+func TestStepMappingExpressions(t *testing.T) {
+	wf := parser.WorkflowFile{Content: []byte(`jobs:
+  build:
+    steps:
+      - uses: org/action@v1
+        with: ${{ fromJSON(inputs.options) }}
+        env: ${{ matrix.env }}
+      - run: echo done`)}
+	if err := parser.ParseWorkflowYAML(&wf); err != nil {
+		t.Fatal(err)
+	}
+	steps := wf.Workflow.Jobs["build"].Steps
+	if len(steps) != 2 || steps[0].UsesLine != 4 || steps[0].WithExpression != "${{ fromJSON(inputs.options) }}" ||
+		steps[0].EnvExpression != "${{ matrix.env }}" || steps[1].Run != "echo done" {
+		t.Fatalf("lost workflow data: %+v", steps)
+	}
+	for _, invalid := range []string{"env: plain", "with: [one]", "env: ${{ }}", "env: ${{ matrix.env }}\n        env: {}"} {
+		wf.Content = []byte("jobs:\n  build:\n    steps:\n      - run: echo\n        " + invalid)
+		if parser.ParseWorkflowYAML(&wf) == nil {
+			t.Errorf("accepted invalid mapping: %s", invalid)
+		}
+	}
+}
+
 func TestParseInvalidWorkflow(t *testing.T) {
 	// Create a temporary invalid YAML file
 	tmpFile, err := os.CreateTemp("", "invalid-workflow-*.yml")

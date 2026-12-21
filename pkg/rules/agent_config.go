@@ -395,20 +395,6 @@ var containerFlagsWithValue = map[string]bool{
 	"--mount":      true,
 }
 
-// officialMCPScope is the npm scope of the MCP project's own reference
-// servers. The scope is controlled by the project maintainers rather than
-// open to anyone, so a package in it is a known publisher, not a name that a
-// typosquatter can claim. Unpinned versions of these servers are still
-// mutable, but they are the canonical local servers an agent is expected to
-// use, so they are not reported as unpinned third-party code.
-const officialMCPScope = "@modelcontextprotocol/"
-
-// isOfficialMCPServer reports whether spec names a server published under
-// the MCP project's own scope.
-func isOfficialMCPServer(spec string) bool {
-	return strings.HasPrefix(strings.ToLower(spec), officialMCPScope)
-}
-
 // unpinnedLaunch reports the package or image reference a server launches
 // without a pin, if any.
 func unpinnedLaunch(server agentconfig.Server) (string, bool) {
@@ -417,12 +403,12 @@ func unpinnedLaunch(server agentconfig.Server) (string, bool) {
 	switch runner {
 	case "npx", "uvx", "bunx", "pnpx":
 		if spec := nodePackageSpec(server.Args); spec != "" {
-			return spec, !isPinnedSpec(spec) && !isOfficialMCPServer(spec)
+			return spec, !isPinnedSpec(spec)
 		}
 	case "npm", "pnpm", "yarn":
 		if len(server.Args) > 0 && isExecSubcommand(server.Args[0]) {
 			if spec := nodePackageSpec(server.Args[1:]); spec != "" {
-				return spec, !isPinnedSpec(spec) && !isOfficialMCPServer(spec)
+				return spec, !isPinnedSpec(spec)
 			}
 		}
 	case "docker", "podman":

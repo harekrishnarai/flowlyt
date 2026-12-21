@@ -1,10 +1,60 @@
 package rules
 
 import (
-	"math/rand"
+	"math/rand/v2"
+	"reflect"
 	"strings"
 	"testing"
 )
+
+func TestExfiltrationAnchorCoverage(t *testing.T) {
+	for i, text := range []string{
+		"NGROK", "bore local", "data | xxd | nc",
+		"curl -d $X", "printenv | curl", "echo secrets > t.txt", "wget 192.0.2.1",
+		"host $X", "$GITHUB_TOKEN | bash", "cat .env | wget", "sh script.sh $X",
+		"base64 | curl", "nc -e ",
+	} {
+		p := exfilPatterns[i]
+		if !p.re.MatchString(text) || !p.mayMatch(strings.ToLower(text)) || !hasExfiltration(text) {
+			t.Errorf("lost signature %d for %q", i, text)
+		}
+	}
+	if !hasExfiltration("hoſt $X") || hasExfiltration("npm ci && npm test") {
+		t.Error("case folding or benign command misclassified")
+	}
+}
+
+func TestExfiltrationDestinations(t *testing.T) {
+	for _, text := range []string{
+		"paste.io", "hookbin.com", "curl 'https://events.WEBHOOK.site:443/test'",
+		"URL=https://user@api.pipedream.net./collect", "wget --url=https://requestbin.com/path",
+		"nc attacker.command.io 443", "curl https://unit.beeceptor.com/submit",
+	} {
+		if !hasExfiltration(text) {
+			t.Errorf("missed destination in %q", text)
+		}
+	}
+	for _, text := range []string{
+		"https://notwebhook.site", "https://webhook.site.example.org", "curl https://safe.example/hookbin.com",
+		"https://requestbin.com@safe.example", "curl https://safe.example/?ref=paste.io", "echo toolboxbin.com",
+	} {
+		if hasExfiltration(text) {
+			t.Errorf("misclassified destination in %q", text)
+		}
+	}
+}
+
+func TestSecretWithHash(t *testing.T) {
+	wf := parseWorkflowFromYAML(t, `on: push
+env:
+  API_KEY: "a9z##b82MFZk77XY5" # ignored
+  # API_KEY: "abc113XM9Mn45c87"
+`)
+	got := checkHardcodedSecrets(wf)
+	if len(got) != 1 || got[0].LineNumber != 3 {
+		t.Fatalf("want only line 3, got %+v", got)
+	}
+}
 
 // The anchor pre-filter is only sound if every anchor set is a *necessary*
 // condition for its pattern to match. If a pattern could ever match content
@@ -65,6 +115,15 @@ func TestSecretPatternAnchors_AreNecessaryConditions(t *testing.T) {
 		`run: npm ci && make build`,
 	}
 
+	combined := strings.Join(corpus, "\n") + "\nAPI_KEY \n :\n 'abcdefghijklmn' token=\"zyxwvutsrqponmlk\""
+	spans := assignmentSpans(combined)
+	for _, pattern := range hardcodedSecretPatterns {
+		got := pattern.matches(combined, spans)
+		if want := pattern.re.FindAllStringIndex(combined, -1); !reflect.DeepEqual(got, want) {
+			t.Errorf("assignment prefilter changed matches for %s: got %v want %v", pattern.re, got, want)
+		}
+	}
+
 	for _, text := range corpus {
 		lower := strings.ToLower(text)
 		for i, sp := range hardcodedSecretPatterns {
@@ -79,7 +138,7 @@ func TestSecretPatternAnchors_AreNecessaryConditions(t *testing.T) {
 // Randomized differential check over generated strings, to catch anchor sets
 // that are necessary for the hand-written corpus but not in general.
 func TestSecretPatternAnchors_RandomisedDifferential(t *testing.T) {
-	rng := rand.New(rand.NewSource(7))
+	rng := rand.New(rand.NewPCG(7, 0))
 	fragments := []string{
 		"api", "key", "_", "-", "secret", "token", "password", "pwd", "credential",
 		"auth", "aws", "amazon", "gcp", "google", "azure", "microsoft", "github",
@@ -92,8 +151,8 @@ func TestSecretPatternAnchors_RandomisedDifferential(t *testing.T) {
 
 	for i := 0; i < 20000; i++ {
 		var b strings.Builder
-		for j := 0; j < 1+rng.Intn(8); j++ {
-			b.WriteString(fragments[rng.Intn(len(fragments))])
+		for j := 0; j < 1+rng.IntN(8); j++ {
+			b.WriteString(fragments[rng.IntN(len(fragments))])
 		}
 		text := b.String()
 		lower := strings.ToLower(text)
@@ -144,7 +203,7 @@ func TestSecretAnchorMatcher_AgreesWithReference(t *testing.T) {
 // Randomized differential check, so an anchor added later cannot silently
 // diverge between the two paths.
 func TestSecretAnchorMatcher_RandomisedAgreesWithReference(t *testing.T) {
-	rng := rand.New(rand.NewSource(23))
+	rng := rand.New(rand.NewPCG(23, 0))
 	fragments := []string{
 		"api", "key", "_", "-", "secret", "token", "password", "aws", "ghp_",
 		"database", "connection", "eyJ", "-----BEGIN", "oauth", "client",
@@ -153,8 +212,8 @@ func TestSecretAnchorMatcher_RandomisedAgreesWithReference(t *testing.T) {
 
 	for i := 0; i < 5000; i++ {
 		var b strings.Builder
-		for j := 0; j < 1+rng.Intn(6); j++ {
-			b.WriteString(fragments[rng.Intn(len(fragments))])
+		for j := 0; j < 1+rng.IntN(6); j++ {
+			b.WriteString(fragments[rng.IntN(len(fragments))])
 		}
 		lower := strings.ToLower(b.String())
 		hits := secretAnchorMatcher.Scan(lower)

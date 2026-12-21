@@ -18,6 +18,7 @@ package rules
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -25,13 +26,169 @@ import (
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 )
 
-// CheckCachePoisoning is the public entry point that detects cache poisoning
-// attack vectors (CP-001 and CP-002).
+// CheckCachePoisoning checks restore keys, PR writes and release cache exposure.
 func CheckCachePoisoning(workflow parser.WorkflowFile) []Finding {
 	findings := make([]Finding, 0, 2)
 	findings = append(findings, checkBroadRestoreKeys(workflow)...)
 	findings = append(findings, checkCacheWriteInPR(workflow)...)
+	return append(findings, checkReleaseCachePoisoning(workflow)...)
+}
+
+// checkReleaseCachePoisoning reports possible cache inputs to a later publication
+// in the same job. A release trigger or job name alone doesn't establish that.
+func checkReleaseCachePoisoning(workflow parser.WorkflowFile) []Finding {
+	var findings []Finding
+	for jobName, job := range workflow.Workflow.Jobs {
+		if isLiteralFalse(job.If) {
+			continue
+		}
+		lastPublish := -1
+		for i := range job.Steps {
+			step := &job.Steps[i]
+			if step.Uses == "" || !restoresReleaseCache(step, &job) || isLiteralFalse(step.If) {
+				continue
+			}
+
+			// Only inspect publish commands for jobs with a restore, once per job.
+			if lastPublish < 0 {
+				lastPublish = len(job.Steps) - 1
+				for lastPublish > i && !publishesRelease(&job.Steps[lastPublish]) {
+					lastPublish--
+				}
+			}
+			if i >= lastPublish {
+				break
+			}
+
+			name := step.Name
+			if name == "" {
+				name = fmt.Sprintf("Step %d", i+1)
+			}
+			findings = append(findings, Finding{
+				RuleID:      "RELEASE_CACHE_POISONING",
+				RuleName:    "Cache Restore Before a Release Step",
+				Description: fmt.Sprintf("This step can restore a cache before step %d publishes or builds with publishing credentials. If an untrusted workflow can populate a matching cache, the release could be affected.", lastPublish+1),
+				Severity:    Medium,
+				Category:    SupplyChain,
+				FilePath:    workflow.Path,
+				JobName:     jobName,
+				StepName:    name,
+				LineNumber:  step.UsesLine,
+				Evidence:    step.Uses,
+				Remediation: "Disable cache restoration in release jobs or isolate publication in a clean job that verifies its inputs.",
+			})
+		}
+	}
 	return findings
+}
+
+// YAML booleans, quoted inputs and literal Actions expressions are equivalent here.
+func literalInput(value any) string {
+	if b, ok := value.(bool); ok {
+		return strconv.FormatBool(b)
+	}
+	s, _ := value.(string)
+	s = strings.TrimSpace(s)
+	if expr, ok := strings.CutPrefix(s, "${{"); ok && strings.HasSuffix(expr, "}}") {
+		s = strings.TrimSpace(strings.TrimSuffix(expr, "}}"))
+	}
+	return strings.ToLower(s)
+}
+
+func restoresReleaseCache(step *parser.Step, job *parser.Job) bool {
+	action, ref, _ := strings.Cut(step.Uses, "@")
+	switch strings.ToLower(action) {
+	case "actions/cache", "actions/cache/restore":
+		return literalInput(step.With["lookup-only"]) != "true"
+	case "astral-sh/setup-uv":
+		cache := literalInput(step.With["enable-cache"])
+		if cache == "" {
+			major, _ := parseSemanticVersion(ref)
+			if major > 0 && major < 6 {
+				return false
+			}
+			cache = "auto"
+		}
+		return cache == "true" || cache == "auto" && !usesSelfHostedRunner(*job)
+	case "actions/setup-go":
+		if cache := literalInput(step.With["cache"]); cache != "" {
+			return cache == "true"
+		}
+		major, _ := parseSemanticVersion(ref)
+		return major == 0 || major >= 4
+	case "actions/setup-node":
+		switch literalInput(step.With["cache"]) {
+		case "npm", "pnpm", "yarn":
+			return true
+		case "":
+			// v5+ can auto-enable caching based on package.json.
+			major, _ := parseSemanticVersion(ref)
+			return major >= 5 && !isLiteralFalse(step.With["package-manager-cache"])
+		}
+	case "actions/setup-python":
+		switch literalInput(step.With["cache"]) {
+		case "pip", "pipenv", "poetry":
+			return true
+		}
+	case "actions/setup-java":
+		switch literalInput(step.With["cache"]) {
+		case "maven", "gradle", "sbt":
+			return true
+		}
+	case "actions/setup-dotnet":
+		return literalInput(step.With["cache"]) == "true"
+	case "ruby/setup-ruby":
+		return literalInput(step.With["bundler-cache"]) == "true"
+	}
+	return false
+}
+
+// Unlike deployCommandPattern, require a publishing command, not just a
+// deployment or a mention of a command in e.g. an echo statement.
+var releaseCommand = regexp.MustCompile(`^(?:[A-Za-z_]\w*=\S+\s+)*(?:` +
+	`(?:npm|pnpm|yarn(?:\s+npm)?|cargo|poetry|uv|hatch|pdm|flit)\s+publish|` +
+	`(?:python3?\s+-m\s+)?twine\s+upload|gh\s+release\s+(?:create|upload)|` +
+	`(?:gem|docker)\s+push|goreleaser\s+release|mvn\s+deploy|(?:\./)?gradlew?\s+publish` +
+	`)(?:\s|$)`)
+
+var nonPublishingFlags = regexp.MustCompile(`(?:^|\s)(?:--dry-run(?:=true)?|--snapshot|--skip(?:=|\s+)publish|--help|-h)(?:\s|$)`)
+
+// A build can run cached code with publishing credentials even if the
+// actual publication happens outside this step.
+var packageBuild = regexp.MustCompile(`^(?:uv build|python3? -m build|cargo build|(?:npm|pnpm|yarn) (?:run )?build)(?:\s|$)`)
+
+func hasPublishingSecret(env map[string]string) bool {
+	for _, key := range []string{"UV_PUBLISH_TOKEN", "TWINE_PASSWORD", "CARGO_REGISTRY_TOKEN", "NPM_TOKEN", "NODE_AUTH_TOKEN"} {
+		if len(namedSecrets(env[key])) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func publishesRelease(step *parser.Step) bool {
+	if isLiteralFalse(step.If) {
+		return false
+	}
+	action, _, _ := strings.Cut(step.Uses, "@")
+	switch strings.ToLower(action) {
+	case "actions/create-release", "actions/upload-release-asset", "softprops/action-gh-release",
+		"ncipollo/release-action", "pypa/gh-action-pypi-publish":
+		return true
+	case "docker/build-push-action":
+		return literalInput(step.With["push"]) == "true"
+	case "goreleaser/goreleaser-action":
+		args, _ := step.With["args"].(string)
+		return releaseCommand.MatchString("goreleaser "+args) && !nonPublishingFlags.MatchString(args)
+	case "":
+		for _, command := range splitShellCommands(step.Run) {
+			if !nonPublishingFlags.MatchString(command) && (releaseCommand.MatchString(command) ||
+				(packageBuild.MatchString(command) && hasPublishingSecret(step.Env))) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // isCacheAction returns true if the uses value refers to any actions/cache variant

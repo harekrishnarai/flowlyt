@@ -22,7 +22,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/harekrishnarai/flowlyt/v2/pkg/analysis/ast"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/linenum"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 )
@@ -295,32 +294,18 @@ func GetInjectionPatterns() InjectionPatterns {
 	}
 }
 
-// checkInjectionVulnerabilities detects injection vulnerabilities from user-controlled input
-func checkInjectionVulnerabilities(workflow parser.WorkflowFile) []Finding {
-	findings := make([]Finding, 0, 1)
-	patterns := GetInjectionPatterns()
-
-	// Compile regex patterns
-	var compiledPatterns []*regexp.Regexp
-	allPatterns := append([]string{}, patterns.GitHub...)
-	allPatterns = append(allPatterns, patterns.GitLab...)
-	allPatterns = append(allPatterns, patterns.Azure...)
-	allPatterns = append(allPatterns, patterns.Tekton...)
-
-	for _, pattern := range allPatterns {
-		if compiled, err := regexp.Compile(pattern); err == nil {
-			compiledPatterns = append(compiledPatterns, compiled)
+var injectionPatterns = func() []*regexp.Regexp {
+	p := GetInjectionPatterns()
+	var compiled []*regexp.Regexp
+	for _, group := range [][]string{p.GitHub, p.GitLab, p.Azure, p.Tekton} {
+		for _, pattern := range group {
+			compiled = append(compiled, regexp.MustCompile(pattern))
 		}
 	}
+	return compiled
+}()
 
-	// Check GitHub Actions workflow (all workflows are GitHub Actions in our parser)
-	findings = append(findings, checkGitHubInjection(workflow, compiledPatterns)...)
-
-	return findings
-}
-
-// checkGitHubInjection checks for injection vulnerabilities in GitHub Actions workflows
-func checkGitHubInjection(workflow parser.WorkflowFile, patterns []*regexp.Regexp) []Finding {
+func checkInjectionVulnerabilities(workflow parser.WorkflowFile) []Finding {
 	var findings []Finding
 	lineMapper := linenum.NewLineMapper(workflow.Content)
 
@@ -335,11 +320,7 @@ func checkGitHubInjection(workflow parser.WorkflowFile, patterns []*regexp.Regex
 
 			// Check 'run' field for shell injection
 			if step.Run != "" {
-				// Skip if expressions are safely routed through the env: block (env-var indirection)
-				if isSafeViaEnvIndirection(step.Run, step.Env) {
-					continue
-				}
-				if injections := findInjections(step.Run, patterns); len(injections) > 0 {
+				if hasInjection(step.Run) {
 					pattern := linenum.FindPattern{
 						Key:   "run",
 						Value: step.Run,
@@ -370,7 +351,7 @@ func checkGitHubInjection(workflow parser.WorkflowFile, patterns []*regexp.Regex
 			if strings.HasPrefix(step.Uses, "actions/github-script@") {
 				if step.With != nil {
 					if script, ok := step.With["script"].(string); ok {
-						if injections := findInjections(script, patterns); len(injections) > 0 {
+						if hasInjection(script) {
 							pattern := linenum.FindPattern{
 								Key:   "script",
 								Value: script,
@@ -404,149 +385,76 @@ func checkGitHubInjection(workflow parser.WorkflowFile, patterns []*regexp.Regex
 	return findings
 }
 
-// findInjections searches for injection patterns in the given text
-func findInjections(text string, patterns []*regexp.Regexp) []string {
-	var injections []string
-	seen := make(map[string]bool)
-
-	// Check if the text contains input validation patterns
-	validationPatterns := []string{
-		`if\s*\[\[\s*"[^"]*"\s*=~\s*\^[^$]+\$\s*\]\]`, // Regex validation pattern
-		`^\s*#.*validate.*input`,                      // Comments about validation
-		`exit\s+1`,                                    // Error handling with exit
-		`echo\s+".*Invalid.*format"`,                  // Validation error messages
-	}
-
-	hasValidation := false
-	for _, pattern := range validationPatterns {
-		if matched, _ := regexp.MatchString(pattern, text); matched {
-			hasValidation = true
-			break
+// Interpolation precedes shell validation. A later regex or exit cannot
+// make interpolated shell source safe. Plain "$VAR" matches no pattern.
+func hasInjection(text string) bool {
+	for _, pattern := range injectionPatterns {
+		if pattern.MatchString(text) {
+			return true
 		}
 	}
-
-	for _, pattern := range patterns {
-		matches := pattern.FindAllStringSubmatch(text, -1)
-		for _, match := range matches {
-			if len(match) > 0 {
-				injection := match[0]
-				if !seen[injection] {
-					// If input validation is present, reduce the confidence
-					// We still report it but at lower severity or skip borderline cases
-					if hasValidation {
-						// Skip common validated input patterns
-						if strings.Contains(injection, "github.event.inputs.version") &&
-							strings.Contains(text, "=~") &&
-							strings.Contains(text, "exit 1") {
-							continue // Skip validated version inputs
-						}
-					}
-
-					injections = append(injections, injection)
-					seen[injection] = true
-				}
-			}
-		}
-	}
-
-	return injections
+	return false
 }
 
-// checkUntrustedCheckoutExecution detects execution of commands after checking out untrusted code
+// Walk once per job. A later checkout of the same path replaces the prior
+// source; a checkout into a different directory does not.
 func checkUntrustedCheckoutExecution(workflow parser.WorkflowFile) []Finding {
-	var findings []Finding
-	lineMapper := linenum.NewLineMapper(workflow.Content)
-
-	// Only check workflows triggered by potentially untrusted events
 	if !hasUntrustedTriggers(workflow) {
-		return findings
+		return nil
 	}
-
-	// Check each job for checkout followed by risky execution
+	var findings []Finding
+	mapper := linenum.NewLineMapper(workflow.Content)
+	pr := hasPullRequestTrigger(workflow) && !hasPullRequestTargetTrigger(workflow)
 	for jobName, job := range workflow.Workflow.Jobs {
-		var hasCheckout bool
-		var checkoutStepIdx int
-
-		// Find checkout steps
-		for stepIdx, step := range job.Steps {
+		explicit := make(map[string]bool)
+		implicit := make(map[string]bool)
+		for i, step := range job.Steps {
 			if strings.HasPrefix(step.Uses, "actions/checkout@") {
-				hasCheckout = true
-				checkoutStepIdx = stepIdx
-
-				// Check if checkout uses untrusted ref
+				path, _ := step.With["path"].(string)
+				if step.If == "" {
+					delete(explicit, path)
+					delete(implicit, path)
+				}
 				if isUntrustedCheckout(step) {
-					// Look for risky execution after this checkout
-					riskySteps := findRiskyExecutionAfterCheckout(job.Steps, stepIdx+1)
-					for _, riskyStep := range riskySteps {
-						stepName := riskyStep.step.Name
-						if stepName == "" {
-							stepName = "Step " + strconv.Itoa(riskyStep.index+1)
-						}
-
-						pattern := linenum.FindPattern{
-							Key:   "run",
-							Value: getStepContent(riskyStep.step),
-						}
-						lineResult := lineMapper.FindLineNumber(pattern)
-						lineNumber := 0
-						if lineResult != nil {
-							lineNumber = lineResult.LineNumber
-						}
-
-						findings = append(findings, Finding{
-							RuleID:      "UNTRUSTED_CHECKOUT_EXECUTION",
-							RuleName:    "Code Execution After Untrusted Checkout",
-							Description: "The workflow checks out untrusted code and then executes commands that could run malicious code from the checkout",
-							Severity:    Critical,
-							Category:    InjectionAttack,
-							FilePath:    workflow.Path,
-							JobName:     jobName,
-							StepName:    stepName,
-							Evidence:    getStepContent(riskyStep.step),
-							Remediation: "Use a trusted checkout reference (like a specific commit SHA) or run risky commands before checkout",
-							LineNumber:  lineNumber,
-						})
-					}
+					explicit[path] = true
+				} else if ref, _ := step.With["ref"].(string); pr && ref == "" {
+					implicit[path] = true
 				}
+				continue
 			}
-		}
-
-		// Also check for implicit checkout risks
-		if hasCheckout {
-			implicitRisks := findImplicitExecutionRisks(job.Steps, checkoutStepIdx)
-			for _, risk := range implicitRisks {
-				stepName := risk.step.Name
-				if stepName == "" {
-					stepName = "Step " + strconv.Itoa(risk.index+1)
-				}
-
-				pattern := linenum.FindPattern{
-					Key:   "uses",
-					Value: getStepContent(risk.step),
-				}
-				lineResult := lineMapper.FindLineNumber(pattern)
-				lineNumber := 0
-				if lineResult != nil {
-					lineNumber = lineResult.LineNumber
-				}
-
-				findings = append(findings, Finding{
-					RuleID:      "UNTRUSTED_CHECKOUT_EXECUTION",
-					RuleName:    "Potential Code Execution After Checkout",
-					Description: "The workflow uses actions or commands that might execute code from the checked out repository",
-					Severity:    High,
-					Category:    InjectionAttack,
-					FilePath:    workflow.Path,
-					JobName:     jobName,
-					StepName:    stepName,
-					Evidence:    getStepContent(risk.step),
-					Remediation: "Verify that the action or command does not execute untrusted code from the repository",
-					LineNumber:  lineNumber,
-				})
+			if len(explicit)+len(implicit) == 0 {
+				continue
 			}
+			action, _, _ := strings.Cut(step.Uses, "@")
+			var severity Severity
+			switch {
+			case len(explicit) > 0 && (checkoutCommand.MatchString(step.Run) || strings.HasPrefix(action, "./")):
+				severity = Critical
+			case action == "docker/build-push-action", action == "github/super-linter",
+				strings.HasPrefix(action, "reviewdog/action-"), action == "codecov/codecov-action":
+				severity = High
+			default:
+				continue
+			}
+			name := step.Name
+			if name == "" {
+				name = "Step " + strconv.Itoa(i+1)
+			}
+			findings = append(findings, Finding{
+				RuleID:      "UNTRUSTED_CHECKOUT_EXECUTION",
+				RuleName:    "Code Execution After Untrusted Checkout",
+				Description: "The workflow checks out untrusted code and then executes commands that could run malicious code from the checkout",
+				Severity:    severity,
+				Category:    InjectionAttack,
+				FilePath:    workflow.Path,
+				JobName:     jobName,
+				StepName:    name,
+				Evidence:    getStepContent(step),
+				Remediation: "Use a trusted checkout reference or run risky commands before checkout",
+				LineNumber:  stepLine(mapper, step),
+			})
 		}
 	}
-
 	return findings
 }
 
@@ -557,6 +465,7 @@ func hasUntrustedTriggers(workflow parser.WorkflowFile) bool {
 		"issues",
 		"issue_comment",
 		"workflow_call",
+		eventWorkflowRun,
 		triggerPullRequest, // Can be risky in public repos
 	}
 
@@ -609,26 +518,19 @@ func hasUntrustedTriggers(workflow parser.WorkflowFile) bool {
 	return false
 }
 
+var untrustedCheckoutRef = regexp.MustCompile(`(?i)\$\{\{[^}]*\bgithub\.(?:head_ref|event\.(?:pull_request\.head\.(?:ref|sha)|workflow_run\.head_(?:sha|branch)))\b`)
+
 // isUntrustedCheckout determines if a checkout step uses untrusted references
 func isUntrustedCheckout(step parser.Step) bool {
 	if step.With != nil {
 		// Check for explicit untrusted refs
-		if ref, ok := step.With["ref"].(string); ok {
-			untrustedRefs := []string{
-				"${{ github.head_ref }}",
-				"${{ github.event.pull_request.head.ref }}",
-				"${{ github.event.pull_request.head.sha }}",
-			}
-			for _, untrustedRef := range untrustedRefs {
-				if strings.Contains(ref, untrustedRef) {
-					return true
-				}
-			}
+		if ref, ok := step.With["ref"].(string); ok && untrustedCheckoutRef.MatchString(ref) {
+			return true
 		}
 
 		// Check for repository parameter (might checkout different repo)
 		if repo, ok := step.With["repository"].(string); ok {
-			if strings.Contains(repo, "${{") {
+			if strings.Contains(repo, "${{") && strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(repo, "${{"), "}}")) != "github.repository" {
 				return true
 			}
 		}
@@ -637,109 +539,8 @@ func isUntrustedCheckout(step parser.Step) bool {
 	return false
 }
 
-type riskyStep struct {
-	step  parser.Step
-	index int
-}
+var checkoutCommand = regexp.MustCompile(`\b(?:npm\s+(?:run|start|test|ci|install)|yarn\s+(?:run|start|test|install)|pip\s+install|python\s+setup\.py|go\s+(?:run|build|test)|make|mvn|gradle|cargo\s+(?:run|build|test)|bundle\s+(?:exec|install))\b|\./[a-zA-Z0-9_-]+\.(?:sh|py|rb|js)\b|chmod\s+.*\+x`)
 
-// findRiskyExecutionAfterCheckout finds steps that could execute checked out code
-func findRiskyExecutionAfterCheckout(steps []parser.Step, startIdx int) []riskyStep {
-	var riskySteps []riskyStep
-
-	buildActions := map[string]bool{
-		"actions/setup-node":   true,
-		"actions/setup-python": true,
-		"actions/setup-go":     true,
-		"actions/setup-java":   true,
-		"ruby/setup-ruby":      true,
-	}
-
-	riskyCommands := []string{
-		`npm\s+(run|start|test|ci|install)`,
-		`yarn\s+(run|start|test|install)`,
-		`pip\s+install`,
-		`python\s+setup\.py`,
-		`go\s+(run|build|test)`,
-		`make\s+`,
-		`mvn\s+`,
-		`gradle\s+`,
-		`cargo\s+(run|build|test)`,
-		`bundle\s+(exec|install)`,
-		`\./[a-zA-Z0-9_-]+\.(sh|py|rb|js)`,
-		`chmod\s+.*\+x`,
-	}
-
-	for i := startIdx; i < len(steps); i++ {
-		step := steps[i]
-
-		// Check for risky actions
-		if step.Uses != "" {
-			actionName := strings.Split(step.Uses, "@")[0]
-			if buildActions[actionName] {
-				riskySteps = append(riskySteps, riskyStep{step, i})
-			}
-		}
-
-		// Check for risky run commands
-		if step.Run != "" {
-			for _, pattern := range riskyCommands {
-				if matched, _ := regexp.MatchString(pattern, step.Run); matched {
-					riskySteps = append(riskySteps, riskyStep{step, i})
-					break
-				}
-			}
-		}
-	}
-
-	return riskySteps
-}
-
-// findImplicitExecutionRisks finds steps that might implicitly execute code
-func findImplicitExecutionRisks(steps []parser.Step, checkoutIdx int) []riskyStep {
-	var riskySteps []riskyStep
-
-	// Actions that might execute code from the repo
-	implicitlyRiskyActions := []string{
-		"docker/build-push-action",
-		"docker/setup-buildx-action",
-		"github/super-linter",
-		"reviewdog/action-",
-		"codecov/codecov-action",
-	}
-
-	for i := checkoutIdx + 1; i < len(steps); i++ {
-		step := steps[i]
-
-		if step.Uses != "" {
-			for _, riskyAction := range implicitlyRiskyActions {
-				if strings.Contains(step.Uses, riskyAction) {
-					riskySteps = append(riskySteps, riskyStep{step, i})
-					break
-				}
-			}
-		}
-	}
-
-	return riskySteps
-}
-
-// isSafeViaEnvIndirection returns true when all untrusted ${{ }} expressions
-// in the run block are safely routed through the step's env: block.
-// This prevents false positives for GitHub's recommended safe pattern:
-//
-//	env:
-//	  TITLE: ${{ github.event.pull_request.title }}
-//	run: echo "$TITLE"
-func isSafeViaEnvIndirection(run string, env map[string]string) bool {
-	tracker := ast.NewExprTaintTracker()
-	paths, err := tracker.PathsForStep(run, env)
-	if err != nil {
-		return false
-	}
-	return !ast.HasUnsafePaths(paths)
-}
-
-// Helper functions
 func getStepContent(step parser.Step) string {
 	if step.Run != "" {
 		return step.Run

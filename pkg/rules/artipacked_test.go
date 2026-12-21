@@ -59,6 +59,21 @@ jobs:
 			want: "",
 		},
 		{
+			name: "checkout + upload repo root (.git excluded by v4 default) -> LOW",
+			yaml: `name: CI
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/upload-artifact@v4
+        with:
+          path: .
+`,
+			want: rules.Low,
+		},
+		{
 			name: "checkout + upload repo root (.git included) -> HIGH",
 			yaml: `name: CI
 on: push
@@ -70,6 +85,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           path: .
+          include-hidden-files: true
 `,
 			want: rules.High,
 		},
