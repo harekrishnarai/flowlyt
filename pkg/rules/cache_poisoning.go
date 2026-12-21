@@ -190,6 +190,16 @@ func checkCacheWriteInPR(workflow parser.WorkflowFile) []Finding {
 	lineMapper := linenum.NewLineMapper(workflow.Content)
 
 	for jobName, job := range workflow.Workflow.Jobs {
+		// A cache write is only a poisoning risk when the run can actually
+		// write the cache. With explicit read-only permissions (the default
+		// for fork PRs) the save is a no-op, so don't report it.
+		effectivePerms := job.Permissions
+		if effectivePerms == nil {
+			effectivePerms = workflow.Workflow.Permissions
+		}
+		if !permsImplyWrite(effectivePerms) {
+			continue
+		}
 		for stepIdx, step := range job.Steps {
 			if step.Uses == "" {
 				continue

@@ -23,15 +23,13 @@ import (
 )
 
 // checkoutFindingSeverity returns the severity of the "Credential Persistence
-// Risk" (checkout) finding, or fatally fails if none is present.
-func checkoutFindingSeverity(t *testing.T, findings []rules.Finding) rules.Severity {
-	t.Helper()
+// Risk" (checkout) finding, or "" if none is present.
+func checkoutFindingSeverity(findings []rules.Finding) rules.Severity {
 	for _, f := range findings {
 		if f.RuleName == "Credential Persistence Risk" {
 			return f.Severity
 		}
 	}
-	t.Fatalf("no checkout credential-persistence finding among %d findings", len(findings))
 	return ""
 }
 
@@ -48,7 +46,7 @@ func TestArtipackedSeverityGating(t *testing.T) {
 		want rules.Severity
 	}{
 		{
-			name: "checkout only, no artifact upload -> LOW",
+			name: "checkout only, no artifact upload -> no finding",
 			yaml: `name: CI
 on: push
 jobs:
@@ -58,7 +56,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: go test ./...
 `,
-			want: rules.Low,
+			want: "",
 		},
 		{
 			name: "checkout + upload repo root (.git included) -> HIGH",
@@ -91,7 +89,7 @@ jobs:
 			want: rules.Low,
 		},
 		{
-			name: "upload-artifact in a different job does not raise the checkout severity",
+			name: "upload-artifact in a different job does not pair with the checkout",
 			yaml: `name: CI
 on: push
 jobs:
@@ -107,15 +105,15 @@ jobs:
         with:
           path: .
 `,
-			want: rules.Low,
+			want: "",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			wf := makeWorkflow(t, tt.yaml)
-			if got := checkoutFindingSeverity(t, rule.Check(wf)); got != tt.want {
-				t.Errorf("checkout severity = %s, want %s", got, tt.want)
+			if got := checkoutFindingSeverity(rule.Check(wf)); got != tt.want {
+				t.Errorf("checkout severity = %q, want %q", got, tt.want)
 			}
 		})
 	}

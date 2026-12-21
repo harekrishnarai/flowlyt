@@ -17,11 +17,59 @@ limitations under the License.
 package rules
 
 import (
+	"regexp"
 	"strings"
 
 	"github.com/harekrishnarai/flowlyt/v2/pkg/linenum"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 )
+
+// deployCommandPattern matches run commands that publish, release or deploy
+// something. Missing concurrency limits only waste runner minutes and race on
+// artifacts for these jobs; a plain build/test job gains little from them, so
+// the rule stays quiet there to avoid a finding on every CI workflow.
+var deployCommandPattern = regexp.MustCompile(`(?i)\b(` +
+	`gh release create|npm publish|yarn publish|pnpm publish|twine upload|` +
+	`poetry publish|uv publish|cargo publish|gem push|mvn deploy|gradle publish|` +
+	`kubectl (apply|rollout|set image)|helm (upgrade|install)|terraform apply|` +
+	`goreleaser release|docker push|aws (s3 sync|deploy|cloudformation deploy|ecs)|` +
+	`vercel( deploy| --prod)|netlify deploy|flyctl deploy|serverless deploy|` +
+	`firebase deploy|wrangler deploy|ansible-playbook|cap deploy` +
+	`)\b`)
+
+// deployActionFragments are action names that deploy, publish or release.
+var deployActionFragments = []string{
+	"actions/deploy-pages",
+	"softprops/action-gh-release",
+	"pypa/gh-action-pypi-publish",
+	"aws-actions/amazon-ecs-deploy-task-definition",
+	"azure/webapps-deploy",
+	"google-github-actions/deploy-cloudrun",
+	"cloudflare/wrangler-action",
+	"docker/build-push-action",
+}
+
+// hasDeployLikeJob reports whether any job deploys, publishes or releases:
+// it targets a GitHub environment, runs a deploy/publish action, or runs a
+// deploy/publish command.
+func hasDeployLikeJob(workflow parser.WorkflowFile) bool {
+	for _, job := range workflow.Workflow.Jobs {
+		if jobHasEnvironment(job) {
+			return true
+		}
+		for _, step := range job.Steps {
+			for _, fragment := range deployActionFragments {
+				if strings.Contains(step.Uses, fragment) {
+					return true
+				}
+			}
+			if deployCommandPattern.MatchString(step.Run) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // CheckConcurrencyLimits is the public entry point for the
 // CONCURRENCY_LIMITS_MISSING rule.
@@ -178,7 +226,7 @@ func classifyCancelInProgress(value interface{}) concurrencyState {
 func checkConcurrencyLimits(workflow parser.WorkflowFile) []Finding {
 	findings := make([]Finding, 0, 1)
 
-	if !hasRapidRetriggerTrigger(workflow) {
+	if !hasRapidRetriggerTrigger(workflow) || !hasDeployLikeJob(workflow) {
 		return findings
 	}
 

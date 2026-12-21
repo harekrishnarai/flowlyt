@@ -962,6 +962,15 @@ func StandardRules() []Rule {
 			Platform:    PlatformGitHub,
 			Check:       CheckOIDCAbuse,
 		},
+		{
+			ID:          "OIDC_OVERPERMISSION",
+			Name:        "OIDC and Contents Over-permission",
+			Description: "id-token: write combined with contents: write when the job does not need both",
+			Severity:    High,
+			Category:    PrivilegeEscalation,
+			Platform:    PlatformGitHub,
+			Check:       checkOIDCOverpermission,
+		},
 		// EI-001/002/003: injection sub-rules registered independently so they
 		// can be enabled/disabled without affecting INJECTION_VULNERABILITY.
 		{

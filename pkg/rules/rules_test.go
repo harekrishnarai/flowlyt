@@ -784,11 +784,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/upload-artifact@v4
+        with:
+          path: dist/
       - run: echo build
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/upload-artifact@v4
+        with:
+          path: dist/
       - run: echo test
 `
 	if n := countCheckoutFindings(twoJobWorkflow); n != 1 {
