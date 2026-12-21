@@ -140,10 +140,10 @@ jobs:
 	}
 }
 
-// TestPRT_LowForBaseCheckout verifies that pull_request_target + checkout without a ref
-// (defaults to base branch) is only a LOW hardening note: the base tree is
-// trusted repository content, so no untrusted PR code runs.
-func TestPRT_LowForBaseCheckout(t *testing.T) {
+// TestPRT_NoFindingForBaseCheckout verifies that pull_request_target + checkout
+// without a ref (defaults to base branch) and no PR-controlled data is clean:
+// the base tree is trusted repository content, so no untrusted PR code runs.
+func TestPRT_NoFindingForBaseCheckout(t *testing.T) {
 	wf := buildPRTWorkflowFile(t, `
 name: PR Base Checkout
 on: pull_request_target
@@ -160,15 +160,37 @@ jobs:
 
 	findings := prtFindingsForRule(wf)
 
+	if len(findings) != 0 {
+		t.Fatalf("expected no INSECURE_PULL_REQUEST_TARGET findings, got %d: %v", len(findings), findings)
+	}
+}
+
+// TestPRT_HighForBaseCheckoutWithPRData verifies that PR-controlled data
+// reaching a run step is still reported even when only the base branch is
+// checked out.
+func TestPRT_HighForBaseCheckoutWithPRData(t *testing.T) {
+	wf := buildPRTWorkflowFile(t, `
+name: PR Base Checkout With Data
+on: pull_request_target
+
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout base
+        uses: actions/checkout@v4
+      - name: Echo title
+        run: echo "${{ github.event.pull_request.title }}"
+`)
+
+	findings := prtFindingsForRule(wf)
+
 	if len(findings) == 0 {
-		t.Fatal("expected at least one INSECURE_PULL_REQUEST_TARGET finding, got none")
+		t.Fatal("expected INSECURE_PULL_REQUEST_TARGET finding for PR data in run step, got none")
 	}
 	for _, f := range findings {
-		if f.Severity == rules.Critical {
-			t.Errorf("expected non-CRITICAL severity for base checkout, got CRITICAL (evidence: %s)", f.Evidence)
-		}
-		if f.Severity != rules.Low {
-			t.Errorf("expected LOW severity for base checkout, got %s", f.Severity)
+		if f.Severity != rules.High {
+			t.Errorf("expected HIGH severity for PR data in run step, got %s", f.Severity)
 		}
 	}
 }
@@ -282,12 +304,7 @@ jobs:
 
 	findings := prtFindingsForRule(wf)
 
-	if len(findings) == 0 {
-		t.Fatal("expected INSECURE_PULL_REQUEST_TARGET finding for array-style trigger, got none")
-	}
-	for _, f := range findings {
-		if f.Severity != rules.Low {
-			t.Errorf("expected LOW for array-style pull_request_target + base checkout, got %s", f.Severity)
-		}
+	if len(findings) != 0 {
+		t.Fatalf("expected no findings for array-style pull_request_target + base checkout, got %v", findings)
 	}
 }

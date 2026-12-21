@@ -123,7 +123,10 @@ func checkUndocumentedPermissions(workflow parser.WorkflowFile) []Finding {
 			}
 
 			// Only write-capable scopes confer authority worth justifying.
-			if !strings.EqualFold(value, "write") {
+			// id-token is excluded: it is an ephemeral token minted per run,
+			// not a persistent repository credential, and its use is already
+			// covered by the OIDC rules.
+			if !strings.EqualFold(value, "write") || strings.EqualFold(scope, "id-token") {
 				continue
 			}
 			if comment != "" {

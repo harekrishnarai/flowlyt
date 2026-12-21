@@ -732,6 +732,39 @@ func jobUploadsGitDir(job parser.Job) bool {
 	return false
 }
 
+// jobUploadsArtifactOrWorkspaceCache reports whether a job uploads an artifact
+// or saves a cache that can contain the checkout workspace. Persisted checkout
+// credentials live in .git, so a cache scoped to a package directory (e.g.
+// ~/.npm) is not an exposure.
+func jobUploadsArtifactOrWorkspaceCache(job parser.Job) bool {
+	for _, step := range job.Steps {
+		if step.Uses == "" {
+			continue
+		}
+		if strings.Contains(step.Uses, "upload-artifact") {
+			return true
+		}
+		if strings.Contains(step.Uses, "actions/cache") && !strings.Contains(step.Uses, "/restore") {
+			if step.With == nil {
+				return true
+			}
+			p, ok := step.With["path"]
+			if !ok {
+				return true
+			}
+			path := strings.TrimSpace(fmt.Sprintf("%v", p))
+			switch path {
+			case ".", "./", "", "**", "**/*":
+				return true
+			}
+			if strings.Contains(path, "github.workspace") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func checkArtipackedVulnerability(workflow parser.WorkflowFile) []Finding {
 	var findings []Finding
 	lineMapper := linenum.NewLineMapper(workflow.Content)
@@ -787,14 +820,21 @@ func checkArtipackedVulnerability(workflow parser.WorkflowFile) []Finding {
 					}
 					seenCheckout[checkoutKey] = true
 
+					// A persisted checkout token is only exposed if the same job
+					// uploads an artifact or a workspace-wide cache that can carry
+					// .git with it. Checkout alone is not a finding.
+					if !jobUploadsArtifactOrWorkspaceCache(job) {
+						continue
+					}
+
 					// Default persist-credentials behavior is only HIGH-risk when
 					// this job uploads an artifact that may include .git (where
 					// the token is stored). Otherwise it is a LOW hardening note,
 					// so we don't flag every checkout in the world at HIGH.
 					severity := Low
-					description := "actions/checkout does not set persist-credentials: false (hardening recommendation; no risky artifact upload detected in this job)"
+					description := "actions/checkout does not set persist-credentials: false and this job uploads an artifact/cache whose path does not include .git"
 					if !hasPersistCredentials {
-						description = "actions/checkout missing persist-credentials: false (hardening recommendation; no risky artifact upload detected in this job)"
+						description = "actions/checkout missing persist-credentials: false and this job uploads an artifact/cache whose path does not include .git"
 					}
 					if jobUploadsGit {
 						severity = High

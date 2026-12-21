@@ -43,15 +43,15 @@ func findingsFor(t *testing.T, ruleID, yamlContent string) []rules.Finding {
 // CONCURRENCY_LIMITS_MISSING
 // ---------------------------------------------------------------------------
 
-func TestConcurrencyLimits_MissingBlockOnPush(t *testing.T) {
+func TestConcurrencyLimits_MissingBlockOnDeploy(t *testing.T) {
 	findings := findingsFor(t, "CONCURRENCY_LIMITS_MISSING", `
 name: CI
 on: push
 jobs:
-  build:
+  deploy:
     runs-on: ubuntu-latest
     steps:
-      - run: make build
+      - run: kubectl apply -f k8s/
 `)
 
 	if len(findings) != 1 {
@@ -89,10 +89,10 @@ concurrency:
   group: ci
   cancel-in-progress: false
 jobs:
-  build:
+  deploy:
     runs-on: ubuntu-latest
     steps:
-      - run: make build
+      - run: kubectl apply -f k8s/
 `)
 
 	if len(findings) != 1 {
@@ -110,10 +110,10 @@ name: CI
 on: push
 concurrency: ci-group
 jobs:
-  build:
+  deploy:
     runs-on: ubuntu-latest
     steps:
-      - run: make build
+      - run: kubectl apply -f k8s/
 `)
 
 	if len(findings) != 1 {
@@ -158,6 +158,24 @@ jobs:
 
 	if len(findings) != 0 {
 		t.Fatalf("expected no findings when a job configures cancellation, got %d", len(findings))
+	}
+}
+
+// A plain build/test workflow has no deploy step, so missing concurrency limits
+// are not reported.
+func TestConcurrencyLimits_BuildOnlyIgnored(t *testing.T) {
+	findings := findingsFor(t, "CONCURRENCY_LIMITS_MISSING", `
+name: CI
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: make build
+`)
+
+	if len(findings) != 0 {
+		t.Fatalf("expected no findings for build-only workflow, got %d", len(findings))
 	}
 }
 

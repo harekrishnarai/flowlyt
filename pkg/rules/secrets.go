@@ -859,11 +859,65 @@ func checkSecretsInherit(workflow parser.WorkflowFile) []Finding {
 		}
 	}
 
-	// Note: Job-level secrets inheritance would need to be checked in the job definition
-	// as the parser.Job struct doesn't currently include a Secrets field
-	// This could be implemented by checking raw YAML content for "secrets: inherit" patterns
+	// Job-level `secrets: inherit` on a reusable-workflow call forwards every
+	// secret to the called workflow. That is HIGH when the caller can be
+	// driven by an untrusted event (a fork PR, a comment, another workflow)
+	// and MEDIUM otherwise, where it is still broader than necessary.
+	untrusted := hasUntrustedTrigger(workflow)
+	for jobName, job := range workflow.Workflow.Jobs {
+		if job.Uses == "" {
+			continue
+		}
+		inherit, ok := job.Secrets.(string)
+		if !ok || !strings.EqualFold(strings.TrimSpace(inherit), "inherit") {
+			continue
+		}
+
+		lineNumber := 0
+		if res := lineMapper.FindLineNumber(linenum.FindPattern{Key: "secrets", Value: "inherit"}); res != nil {
+			lineNumber = res.LineNumber
+		}
+
+		severity := Medium
+		description := "Reusable workflow call inherits all caller secrets instead of passing only the ones it needs"
+		if untrusted {
+			severity = High
+			description = "Reusable workflow call inherits all caller secrets on an untrusted trigger, exposing them to attacker-influenced code"
+		}
+
+		findings = append(findings, Finding{
+			RuleID:      "SECRETS_INHERIT",
+			RuleName:    "Secret Inheritance Issues",
+			Description: description,
+			Severity:    severity,
+			Category:    SecretExposure,
+			FilePath:    workflow.Path,
+			JobName:     jobName,
+			StepName:    "secrets: inherit",
+			Evidence:    "secrets: inherit",
+			Remediation: "Pass only the required secrets explicitly: secrets: { DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }} }",
+			LineNumber:  lineNumber,
+		})
+	}
 
 	return findings
+}
+
+// hasUntrustedTrigger reports whether the workflow can be driven by an
+// external, unauthenticated party. pull_request is excluded because GitHub
+// withholds secrets from fork pull requests.
+func hasUntrustedTrigger(workflow parser.WorkflowFile) bool {
+	untrusted := map[string]bool{
+		"pull_request_target": true,
+		"issue_comment":       true,
+		"workflow_run":        true,
+	}
+	for _, trigger := range extractTriggerNames(workflow.Workflow.On) {
+		if untrusted[trigger] {
+			return true
+		}
+	}
+	return false
 }
 
 // checkOverprovisionedSecrets detects workflows with excessive secret access

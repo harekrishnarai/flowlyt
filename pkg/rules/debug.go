@@ -31,10 +31,10 @@ func checkDebugArtifacts(workflow parser.WorkflowFile) []Finding {
 
 	lineMapper := linenum.NewLineMapper(workflow.Content)
 
-	// Look for artifact upload actions
+	// Only uploads can expose repository contents. Downloading an artifact
+	// brings data in; it is not a data-exposure signal on its own.
 	artifactActions := []string{
 		"actions/upload-artifact",
-		"actions/download-artifact",
 	}
 
 	for jobName, job := range workflow.Workflow.Jobs {
@@ -55,7 +55,7 @@ func checkDebugArtifacts(workflow parser.WorkflowFile) []Finding {
 						findings = append(findings, Finding{
 							RuleID:      "DEBUG_ARTIFACTS_UPLOAD",
 							RuleName:    "Debug Artifacts Upload",
-							Description: "Workflow uploads or downloads artifacts which may contain sensitive data",
+							Description: "Workflow uploads artifacts which may contain sensitive data",
 							Severity:    Info,
 							Category:    DataExposure,
 							FilePath:    workflow.Path,
@@ -284,8 +284,10 @@ func checkDebugOidcActions(workflow parser.WorkflowFile) []Finding {
 		}
 	}
 
-	// Check workflow-level permissions
-	if workflow.Workflow.Permissions != nil {
+	// Check workflow-level permissions. A single-job workflow is effectively
+	// job-scoped, so the note only adds value when the grant is inherited by
+	// several jobs.
+	if workflow.Workflow.Permissions != nil && len(workflow.Workflow.Jobs) > 1 {
 		if permMap, ok := workflow.Workflow.Permissions.(map[string]interface{}); ok {
 			if idTokenValue, exists := permMap["id-token"]; exists {
 				if idToken, ok := idTokenValue.(string); ok && idToken == permissionWrite {

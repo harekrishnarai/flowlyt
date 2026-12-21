@@ -18,6 +18,7 @@ package rules
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/harekrishnarai/flowlyt/v2/pkg/linenum"
@@ -108,6 +109,162 @@ func checkOIDCWithoutEnvironmentScope(workflow parser.WorkflowFile) []Finding {
 	}
 
 	return findings
+}
+
+// checkOIDCOverpermission implements OIDC_OVERPERMISSION.
+//
+// Combining id-token: write (which mints a token exchangeable for cloud
+// credentials) with contents: write (which can modify the repository) gives a
+// compromised step both identity and repository authority. The rule uses
+// heuristics for "needed":
+//   - id-token is considered needed only when a step uses a known OIDC
+//     consumer (cloud login actions, ACTIONS_ID_TOKEN_* variables) or runs a
+//     deploy/publish command;
+//   - contents: write is considered needed only when a step pushes commits or
+//     tags, creates a release, or uses a release/publish action.
+//
+// Both grants present with neither need -> HIGH. One need satisfied but the
+// other not -> MEDIUM. Both needed -> no finding.
+func checkOIDCOverpermission(workflow parser.WorkflowFile) []Finding {
+	var findings []Finding
+
+	for jobID, job := range workflow.Workflow.Jobs {
+		effective := job.Permissions
+		if effective == nil {
+			effective = workflow.Workflow.Permissions
+		}
+
+		idTokenWrite := permissionGrantsWrite(effective, "id-token")
+		contentsWrite := permissionGrantsWrite(effective, "contents")
+		if !idTokenWrite || !contentsWrite {
+			continue
+		}
+
+		needsOIDC := jobNeedsOIDC(job)
+		needsContents := jobNeedsContentsWrite(job)
+		if needsOIDC && needsContents {
+			continue
+		}
+
+		severity := High
+		if needsOIDC || needsContents {
+			severity = Medium
+		}
+
+		jobName := job.Name
+		if jobName == "" {
+			jobName = jobID
+		}
+
+		lineNumber := 0
+		if len(workflow.Content) > 0 {
+			if res := linenum.NewLineMapper(workflow.Content).FindLineNumber(linenum.FindPattern{Value: "id-token"}); res != nil {
+				lineNumber = res.LineNumber
+			}
+		}
+
+		findings = append(findings, Finding{
+			RuleID:      "OIDC_OVERPERMISSION",
+			RuleName:    "OIDC and Contents Over-permission",
+			Description: "Job grants both id-token: write and contents: write although its steps do not need both, giving a compromised step identity and repository write access",
+			Severity:    severity,
+			Category:    PrivilegeEscalation,
+			FilePath:    workflow.Path,
+			JobName:     jobName,
+			StepName:    "",
+			LineNumber:  lineNumber,
+			Evidence:    fmt.Sprintf("job '%s': id-token: write + contents: write", jobName),
+			Remediation: "Grant id-token: write only to the job that authenticates with OIDC, and contents: write only to the job that pushes or releases.",
+		})
+	}
+
+	return findings
+}
+
+// permissionGrantsWrite reports whether a permissions value grants write on a scope.
+// nil means the GitHub default, which is treated as not-explicitly-granted here.
+func permissionGrantsWrite(perms interface{}, scope string) bool {
+	switch v := perms.(type) {
+	case string:
+		return strings.EqualFold(v, "write-all")
+	case map[string]interface{}:
+		for key, val := range v {
+			if strings.EqualFold(key, scope) {
+				if s, ok := val.(string); ok {
+					return strings.EqualFold(s, "write")
+				}
+			}
+		}
+	case map[interface{}]interface{}:
+		for key, val := range v {
+			keyStr, ok := key.(string)
+			if !ok || !strings.EqualFold(keyStr, scope) {
+				continue
+			}
+			if s, ok := val.(string); ok {
+				return strings.EqualFold(s, "write")
+			}
+		}
+	}
+	return false
+}
+
+// oidcConsumerFragments are actions that exchange the OIDC token for credentials.
+var oidcConsumerFragments = []string{
+	"aws-actions/configure-aws-credentials",
+	"azure/login",
+	"google-github-actions/auth",
+	"hashicorp/vault-action",
+	"actions/attest-build-provenance",
+	"actions/attest",
+	"pypa/gh-action-pypi-publish",
+	"sigstore/cosign-installer",
+	"docker/login-action",
+}
+
+// jobNeedsOIDC applies the heuristic described on checkOIDCOverpermission.
+func jobNeedsOIDC(job parser.Job) bool {
+	for _, step := range job.Steps {
+		for _, fragment := range oidcConsumerFragments {
+			if strings.Contains(step.Uses, fragment) {
+				return true
+			}
+		}
+		if strings.Contains(step.Run, "ACTIONS_ID_TOKEN_REQUEST") ||
+			strings.Contains(step.Run, "id_token") ||
+			deployCommandPattern.MatchString(step.Run) {
+			return true
+		}
+		for _, value := range step.Env {
+			if strings.Contains(value, "ACTIONS_ID_TOKEN") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// contentsWriteCommandPattern matches steps that legitimately mutate repository contents.
+var contentsWriteCommandPattern = regexp.MustCompile(`(?i)\b(` +
+	`git push|git tag|gh release (create|upload)|gh api .*(-X|--method) (POST|PATCH|PUT|DELETE)|` +
+	`npm publish|pypi-publish|twine upload|goreleaser release` +
+	`)\b`)
+
+// jobNeedsContentsWrite applies the heuristic described on checkOIDCOverpermission.
+func jobNeedsContentsWrite(job parser.Job) bool {
+	for _, step := range job.Steps {
+		if contentsWriteCommandPattern.MatchString(step.Run) {
+			return true
+		}
+		switch {
+		case strings.Contains(step.Uses, "softprops/action-gh-release"),
+			strings.Contains(step.Uses, "actions/create-release"),
+			strings.Contains(step.Uses, "peter-evans/create-pull-request"),
+			strings.Contains(step.Uses, "pypa/gh-action-pypi-publish"):
+			return true
+		}
+	}
+	return false
 }
 
 // hasIDTokenWrite returns true if the given permissions value grants id-token: write access.

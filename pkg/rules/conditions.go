@@ -175,22 +175,21 @@ func checkUnsoundContains(workflow parser.WorkflowFile) []Finding {
 	return findings
 }
 
-func hasUnsoundLogic(condition string) bool {
-	// Check for actually dangerous condition patterns, not just any use of github.event
-	unsoundPatterns := []string{
-		// Only flag unquoted usage in shell context or dangerous equality checks
-		`\$\{\{\s*github\.event\.[^}]*\s*\}\}\s*\|\s*sh`,         // Unquoted github.event piped to shell
-		`\$\{\{\s*github\.event\.[^}]*\s*\}\}\s*\|\s*bash`,       // Unquoted github.event piped to bash
-		`eval.*\$\{\{\s*github\.event`,                           // github.event in eval context
-		`github\.event\.pull_request\.head\.ref.*==.*[^'].*[^']`, // Unquoted ref comparison (not quoted string)
-		`github\.event\.issue\.title.*==.*[^'].*[^']`,            // Unquoted issue title comparison
-		`github\.event\.comment\.body.*==.*[^'].*[^']`,           // Unquoted comment body comparison
-		`\|\|.*always\(\).*github\.event`,                        // Combining always() with event data unsafely
-		`&&.*\!.*canceled\(\).*github\.event`,                    // Complex negation with event data
-	}
+// unsoundLogicPatterns are compiled once: hasUnsoundLogic runs for every step
+// condition in every workflow.
+var unsoundLogicPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\$\{\{\s*github\.event\.[^}]*\s*\}\}\s*\|\s*sh`),         // Unquoted github.event piped to shell
+	regexp.MustCompile(`(?i)\$\{\{\s*github\.event\.[^}]*\s*\}\}\s*\|\s*bash`),       // Unquoted github.event piped to bash
+	regexp.MustCompile(`(?i)eval.*\$\{\{\s*github\.event`),                           // github.event in eval context
+	regexp.MustCompile(`(?i)github\.event\.pull_request\.head\.ref.*==.*[^'].*[^']`), // Unquoted ref comparison (not quoted string)
+	regexp.MustCompile(`(?i)github\.event\.issue\.title.*==.*[^'].*[^']`),            // Unquoted issue title comparison
+	regexp.MustCompile(`(?i)github\.event\.comment\.body.*==.*[^'].*[^']`),           // Unquoted comment body comparison
+	regexp.MustCompile(`(?i)\|\|.*always\(\).*github\.event`),                        // Combining always() with event data unsafely
+	regexp.MustCompile(`(?i)&&.*\!.*canceled\(\).*github\.event`),                    // Complex negation with event data
+}
 
-	for _, pattern := range unsoundPatterns {
-		re := regexp.MustCompile(`(?i)` + pattern)
+func hasUnsoundLogic(condition string) bool {
+	for _, re := range unsoundLogicPatterns {
 		if re.MatchString(condition) {
 			return true
 		}
@@ -199,21 +198,20 @@ func hasUnsoundLogic(condition string) bool {
 	return false
 }
 
-func hasVulnerableContains(condition string) bool {
-	// Check for contains() patterns that can be bypassed in security-sensitive contexts.
-	//
-	// github.ref is intentionally excluded: ref-based conditions (e.g. contains(github.ref, 'l10n'))
-	// are almost always branch/environment filters, not security gates. Flagging them produces
-	// high false-positive rates. Note: pull_request_target workflows where an attacker controls the
-	// source branch ref are covered by the dedicated INSECURE_PULL_REQUEST_TARGET rule instead.
-	vulnerablePatterns := []string{
-		`contains\(.*github\.event.*,\s*'[^']*'\)`,      // Contains with event data (user-controlled)
-		`contains\(.*github\.actor.*,\s*'[^']*'\)`,      // Contains with actor (spoofable username)
-		`contains\(.*steps\..*\.outputs.*,\s*'[^']*'\)`, // Contains with step outputs (taint source)
-	}
+// vulnerableContainsPatterns are compiled once; see unsoundLogicPatterns.
+//
+// github.ref is intentionally excluded: ref-based conditions (e.g. contains(github.ref, 'l10n'))
+// are almost always branch/environment filters, not security gates. Flagging them produces
+// high false-positive rates. Note: pull_request_target workflows where an attacker controls the
+// source branch ref are covered by the dedicated INSECURE_PULL_REQUEST_TARGET rule instead.
+var vulnerableContainsPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)contains\(.*github\.event.*,\s*'[^']*'\)`),      // Contains with event data (user-controlled)
+	regexp.MustCompile(`(?i)contains\(.*github\.actor.*,\s*'[^']*'\)`),      // Contains with actor (spoofable username)
+	regexp.MustCompile(`(?i)contains\(.*steps\..*\.outputs.*,\s*'[^']*'\)`), // Contains with step outputs (taint source)
+}
 
-	for _, pattern := range vulnerablePatterns {
-		re := regexp.MustCompile(`(?i)` + pattern)
+func hasVulnerableContains(condition string) bool {
+	for _, re := range vulnerableContainsPatterns {
 		if re.MatchString(condition) {
 			return true
 		}

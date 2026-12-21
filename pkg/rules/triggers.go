@@ -39,6 +39,57 @@ var untrustedHeadRefPat = regexp.MustCompile(
 	`\$\{\{\s*(github\.event\.pull_request\.head\.(sha|ref)|github\.head_ref)\s*\}\}`,
 )
 
+// prControlledDataPat matches expressions that expose attacker-controlled pull
+// request content (the PR head, title/body, author, changed files, ...). The
+// base branch/commit is deliberately excluded: it is trusted repository state.
+var prControlledDataPat = regexp.MustCompile(`(?i)\$\{\{\s*(` +
+	`github\.event\.pull_request\.(head\.(sha|ref)|title|body|user\.login|labels|commits|changed_files|diff_url|patch_url)|` +
+	`github\.head_ref|` +
+	`github\.event\.issue\.(title|body)|` +
+	`github\.event\.comment\.body|` +
+	`github\.event\.review\.body|` +
+	`github\.event\.discussion\.(title|body)` +
+	`)\s*\}\}`)
+
+// jobHasPRControlledInput reports whether a job actually consumes
+// PR-controlled data: a checkout of the PR head, or a PR expression reaching a
+// step's run command, environment or inputs. A pull_request_target workflow
+// that only checks out the trusted base branch and runs static commands is not
+// exposed to PR code.
+func jobHasPRControlledInput(job parser.Job) bool {
+	for _, step := range job.Steps {
+		if strings.HasPrefix(step.Uses, "actions/checkout") && step.With != nil {
+			if ref, ok := step.With["ref"].(string); ok && untrustedHeadRefPat.MatchString(ref) {
+				return true
+			}
+		}
+		if prControlledDataPat.MatchString(step.Run) {
+			return true
+		}
+		for _, value := range step.Env {
+			if prControlledDataPat.MatchString(value) {
+				return true
+			}
+		}
+		for _, value := range step.With {
+			if str, ok := value.(string); ok && prControlledDataPat.MatchString(str) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// workflowHasPRControlledInput reports whether any job consumes PR-controlled data.
+func workflowHasPRControlledInput(workflow parser.WorkflowFile) bool {
+	for _, job := range workflow.Workflow.Jobs {
+		if jobHasPRControlledInput(job) {
+			return true
+		}
+	}
+	return false
+}
+
 // classifyPRTCheckout scans the steps of a job and returns the highest checkout risk seen.
 func classifyPRTCheckout(steps []parser.Step) prtCheckoutRisk {
 	risk := prtNoCheckout
@@ -98,17 +149,16 @@ func checkInsecurePullRequestTarget(workflow parser.WorkflowFile) []Finding {
 		case prtHeadCheckout:
 			severity = Critical
 			evidence = "pull_request_target with checkout of untrusted PR head ref (head.sha/head.ref/github.head_ref)"
-		case prtBaseCheckout:
-			// Checking out the base branch does not execute PR code: the tree
-			// is the repository's own trusted content. The persisted token in
-			// .git/config is covered by ARTIPACKED when an artifact upload
-			// could expose it, so this is a hardening note, not a vulnerability.
-			severity = Low
-			evidence = "pull_request_target with checkout of the base branch (no untrusted PR ref; PR code is not executed)"
-		case prtNoCheckout:
-			// No-checkout PRT workflows (labelers, commenters) are safe by design.
-			// Emitting an Info finding per job pollutes reports without actionable value.
-			continue
+		case prtBaseCheckout, prtNoCheckout:
+			// Checking out the base branch does not execute PR code, and
+			// no-checkout PRT workflows (labelers, commenters) are safe by
+			// design. Only report when PR-controlled data actually reaches a
+			// step in this job.
+			if !jobHasPRControlledInput(job) {
+				continue
+			}
+			severity = High
+			evidence = "pull_request_target exposes PR-controlled data to a workflow step"
 		}
 
 		// Find a representative line number (first checkout step, or step 0).
@@ -649,8 +699,12 @@ func checkExternalTrigger(workflow parser.WorkflowFile) []Finding {
 	}
 
 	for _, trigger := range triggerEvents {
-		// pull_request_target is always dangerous — elevated permissions on fork code
+		// pull_request_target is dangerous when PR-controlled data actually
+		// reaches a step (head checkout or a PR expression in a run/env/with).
 		if risk, isDangerous := dangerousTriggers[trigger]; isDangerous {
+			if trigger == triggerPullRequestTarget && !workflowHasPRControlledInput(workflow) {
+				continue
+			}
 			lineResult := lineMapper.FindLineNumber(linenum.FindPattern{
 				Key:   "on",
 				Value: trigger,
