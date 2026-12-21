@@ -28,6 +28,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/harekrishnarai/flowlyt/v2/pkg/agentconfig"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/constants"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/gitlab"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
@@ -449,6 +450,13 @@ func scanRepoTool(args json.RawMessage) toolResult {
 		return errorResult(err.Error())
 	}
 
+	// Agent configuration is independent of the CI platform and may be the
+	// only thing a repository carries.
+	agentFiles, agentErr := agentconfig.Discover(input.Path)
+	if agentErr != nil {
+		agentFiles = nil
+	}
+
 	var workflows []parser.WorkflowFile
 	if platform == constants.PlatformGitLab {
 		workflows, err = gitlab.FindGitLabWorkflows(input.Path)
@@ -456,12 +464,20 @@ func scanRepoTool(args json.RawMessage) toolResult {
 		workflows, err = parser.FindWorkflows(input.Path)
 	}
 	if err != nil {
-		return errorResult("failed to load workflows: " + err.Error())
+		if len(agentFiles) == 0 {
+			return errorResult("failed to load workflows: " + err.Error())
+		}
+		workflows = nil
 	}
 
 	findings, err := executeRules(workflows, platform)
 	if err != nil {
 		return errorResult(err.Error())
+	}
+	if len(agentFiles) > 0 {
+		findings = append(findings, executeAgentConfigRules(agentFiles)...)
+		findings = report.DeduplicateFindings(findings)
+		findings = report.SortFindingsBySeverity(findings)
 	}
 	findings, err = filterBySeverity(findings, input.MinSeverity)
 	if err != nil {
@@ -517,6 +533,25 @@ func executeRules(workflows []parser.WorkflowFile, platform string) ([]rules.Fin
 
 	findings = report.DeduplicateFindings(findings)
 	return report.SortFindingsBySeverity(findings), nil
+}
+
+// executeAgentConfigRules audits AI agent and MCP configuration through the
+// same rule engine as workflows, restricted to the AI_AGENT rule subset.
+func executeAgentConfigRules(files []agentconfig.File) []rules.Finding {
+	agentRules := rules.FilterRulesByCategory(rules.StandardRules(), rules.AIAgent)
+	if len(agentRules) == 0 {
+		return nil
+	}
+
+	engine := rules.NewRuleEngine(nil)
+	engine.SetContextAware(false)
+
+	var findings []rules.Finding
+	for _, file := range files {
+		workflow := parser.WorkflowFile{Path: file.Path, Name: file.Name, Content: file.Content}
+		findings = append(findings, engine.ExecuteRules(workflow, agentRules)...)
+	}
+	return findings
 }
 
 func normalizePlatform(platform string) (string, error) {

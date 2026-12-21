@@ -29,6 +29,7 @@ import (
 
 	"github.com/urfave/cli/v2"
 
+	"github.com/harekrishnarai/flowlyt/v2/pkg/agentconfig"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/ai"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/analysis/astutil"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/concurrent"
@@ -695,6 +696,36 @@ func prepareSecurityRules(c *cli.Context, cfg *config.Config, platform string) (
 	return filteredRules, nil
 }
 
+// discoverScanInputs locates the workflow files and AI agent configuration for
+// a scan.
+//
+// Agent configuration is discovered from the repository root, independently
+// of the CI platform. A repository that only carries agent configuration is
+// still worth scanning, so a workflow-discovery failure is tolerated when
+// agent files were found; any other failure is returned.
+func discoverScanInputs(workflowFile, repoLocalPath, platform string) ([]parser.WorkflowFile, []agentconfig.File, error) {
+	var agentFiles []agentconfig.File
+	if workflowFile == "" && repoLocalPath != "" {
+		files, err := agentconfig.Discover(repoLocalPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "⚠️  Skipping AI agent configuration analysis: %v\n", err)
+		} else {
+			agentFiles = files
+		}
+	}
+
+	workflowFiles, err := findWorkflowFiles(workflowFile, repoLocalPath, platform)
+	if err != nil {
+		if workflowFile != "" || len(agentFiles) == 0 {
+			return nil, nil, err
+		}
+		fmt.Fprintf(os.Stderr, "⚠️  %v\n", err)
+		return nil, agentFiles, nil
+	}
+
+	return workflowFiles, agentFiles, nil
+}
+
 // runAnalysis executes all analysis steps on the workflow files using concurrent processing
 func runAnalysis(c *cli.Context, workflowFiles []parser.WorkflowFile, standardRules []rules.Rule, policyEngine *policies.PolicyEngine, cfg *config.Config, repoURL string) ([]rules.Finding, error) { // Create concurrent processor configuration
 	// Progress lines are written to stdout, which would corrupt a JSONL
@@ -781,6 +812,28 @@ func runAnalysis(c *cli.Context, workflowFiles []parser.WorkflowFile, standardRu
 	}
 
 	return findings, nil
+}
+
+// runAgentConfigAnalysis audits AI agent and MCP configuration files through
+// the same rule engine as workflows. Only AI_AGENT rules run: a JSON manifest
+// is not a CI workflow, so workflow rules would only misfire on it.
+func runAgentConfigAnalysis(files []agentconfig.File, standardRules []rules.Rule, cfg *config.Config) []rules.Finding {
+	agentRules := rules.FilterRulesByCategory(standardRules, rules.AIAgent)
+	if len(agentRules) == 0 {
+		return nil
+	}
+
+	engine := rules.NewRuleEngine(cfg)
+	// Agent configuration has no jobs, triggers or permissions for the
+	// context analyzer to reason about.
+	engine.SetContextAware(false)
+
+	var findings []rules.Finding
+	for _, file := range files {
+		workflow := parser.WorkflowFile{Path: file.Path, Name: file.Name, Content: file.Content}
+		findings = append(findings, engine.ExecuteRules(workflow, agentRules)...)
+	}
+	return findings
 }
 
 // runDependabotAnalysis discovers and audits Dependabot configuration files.
@@ -1219,8 +1272,8 @@ func scan(c *cli.Context, outputFormat, outputFile string) error {
 		defer cleanup()
 	}
 
-	// Find workflow files based on platform
-	workflowFiles, err := findWorkflowFiles(workflowFile, repoLocalPath, platform)
+	// Find workflow and agent-config files based on platform
+	workflowFiles, agentFiles, err := discoverScanInputs(workflowFile, repoLocalPath, platform)
 	if err != nil {
 		return err
 	}
@@ -1285,6 +1338,12 @@ func scan(c *cli.Context, outputFormat, outputFile string) error {
 		} else {
 			allFindings = append(allFindings, dependabotFindings...)
 		}
+	}
+
+	// AI agent and MCP configuration is another separate input type, audited
+	// through the same rule engine as workflows but with its own rule subset.
+	if len(agentFiles) > 0 {
+		allFindings = append(allFindings, runAgentConfigAnalysis(agentFiles, standardRules, cfg)...)
 	}
 
 	astInsights := astutil.CollectInsights(workflowFiles)

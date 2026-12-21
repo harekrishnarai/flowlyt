@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem@0.6.2", "./docs"]
+    },
+    "local": {
+      "command": "uvx",
+      "args": ["some-server==1.2.3"],
+      "env": {
+        "API_KEY": "${API_KEY}"
+      }
+    },
+    "remote": {
+      "url": "https://mcp.example.com/sse"
+    }
+  }
+}

@@ -217,6 +217,8 @@ const (
 	AccessControl       Category = "ACCESS_CONTROL"
 	PrivilegeEscalation Category = "PRIVILEGE_ESCALATION"
 	DataExposure        Category = "DATA_EXPOSURE"
+	// AIAgent covers MCP manifests and agent instruction files.
+	AIAgent Category = "AI_AGENT"
 )
 
 // SecretsExposure is a deprecated alias for [SecretExposure].
@@ -266,7 +268,7 @@ type Finding struct {
 
 // StandardRules returns the list of built-in security rules
 func StandardRules() []Rule {
-	return []Rule{
+	return append([]Rule{
 		{
 			ID:          "MALICIOUS_CURL_PIPE_BASH",
 			Name:        "Curl Pipe to Shell",
@@ -952,7 +954,19 @@ func StandardRules() []Rule {
 			Platform:    PlatformGitHub,
 			Check:       CheckAIAgentCommentTriggered,
 		},
+	}, AgentConfigRules()...)
+}
+
+// FilterRulesByCategory returns the rules belonging to category, preserving
+// their order.
+func FilterRulesByCategory(rules []Rule, category Category) []Rule {
+	filtered := make([]Rule, 0, len(rules))
+	for _, rule := range rules {
+		if rule.Category == category {
+			filtered = append(filtered, rule)
+		}
 	}
+	return filtered
 }
 
 // FilterRulesByPlatform filters rules based on target platform compatibility

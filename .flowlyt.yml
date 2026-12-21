@@ -104,7 +104,8 @@ rules:
       - "tests/**"
       - "examples/**"
       - "docs/**"
-      - "*.md"
+      # Markdown is deliberately not ignored: agent instruction files
+      # (AGENTS.md, CLAUDE.md) are Markdown and must stay scannable.
     
     # Rule-specific ignore patterns
     rules:
