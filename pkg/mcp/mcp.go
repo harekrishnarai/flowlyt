@@ -1,0 +1,504 @@
+/*
+Copyright 2025 Hare Krishna Rai
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package mcp exposes Flowlyt's workflow analysis as a Model Context Protocol
+// server over stdio (newline-delimited JSON-RPC 2.0).
+package mcp
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"github.com/harekrishnarai/flowlyt/v2/pkg/constants"
+	"github.com/harekrishnarai/flowlyt/v2/pkg/gitlab"
+	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
+	"github.com/harekrishnarai/flowlyt/v2/pkg/report"
+	"github.com/harekrishnarai/flowlyt/v2/pkg/rules"
+)
+
+// protocol versions this server understands.
+const (
+	latestProtocolVersion = "2025-06-18"
+	// maxMessageSize bounds a single JSON-RPC line. Workflows are embedded in
+	// tool arguments, so the default scanner limit (64 KiB) is too small.
+	maxMessageSize = 16 << 20
+)
+
+var supportedProtocolVersions = map[string]bool{
+	"2024-11-05": true,
+	"2025-03-26": true,
+	"2025-06-18": true,
+}
+
+// Server speaks MCP over a pair of streams. It is safe to embed in a CLI
+// command: all diagnostics go to stderr, never to the protocol stream.
+type Server struct {
+	in      io.Reader
+	out     io.Writer
+	version string
+}
+
+// NewServer creates an MCP server reading requests from in and writing
+// responses to out. version is reported as the serverInfo version.
+func NewServer(in io.Reader, out io.Writer, version string) *Server {
+	return &Server{in: in, out: out, version: version}
+}
+
+// Serve processes newline-delimited JSON-RPC messages until the input closes.
+func (s *Server) Serve() error {
+	scanner := bufio.NewScanner(s.in)
+	scanner.Buffer(make([]byte, 64*1024), maxMessageSize)
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		s.handleLine([]byte(line))
+	}
+
+	return scanner.Err()
+}
+
+type request struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type response struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Result  interface{}     `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func (s *Server) handleLine(line []byte) {
+	var req request
+	if err := json.Unmarshal(line, &req); err != nil {
+		s.write(response{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("null"),
+			Error:   &rpcError{Code: -32700, Message: "Parse error: " + err.Error()},
+		})
+		return
+	}
+
+	isNotification := req.ID == nil
+
+	switch req.Method {
+	case "initialize":
+		s.respond(req, s.initialize(req.Params))
+	case "notifications/initialized":
+		// Notification: no response.
+	case "ping":
+		s.respond(req, map[string]interface{}{})
+	case "tools/list":
+		s.respond(req, map[string]interface{}{"tools": toolDefinitions()})
+	case "tools/call":
+		result, rpcErr := s.callTool(req.Params)
+		if rpcErr != nil {
+			s.respondError(req, rpcErr)
+			return
+		}
+		s.respond(req, result)
+	default:
+		if !isNotification {
+			s.respondError(req, &rpcError{Code: -32601, Message: "Method not found: " + req.Method})
+		}
+	}
+}
+
+// respond writes a result for requests. Notifications are silently dropped.
+func (s *Server) respond(req request, result interface{}) {
+	if req.ID == nil {
+		return
+	}
+	s.write(response{JSONRPC: "2.0", ID: req.ID, Result: result})
+}
+
+func (s *Server) respondError(req request, rpcErr *rpcError) {
+	if req.ID == nil {
+		return
+	}
+	s.write(response{JSONRPC: "2.0", ID: req.ID, Error: rpcErr})
+}
+
+func (s *Server) write(resp response) {
+	data, err := json.Marshal(resp)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "flowlyt mcp: failed to marshal response: %v\n", err)
+		return
+	}
+	if _, err := s.out.Write(append(data, '\n')); err != nil {
+		fmt.Fprintf(os.Stderr, "flowlyt mcp: failed to write response: %v\n", err)
+	}
+}
+
+func (s *Server) initialize(params json.RawMessage) map[string]interface{} {
+	var initParams struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if err := json.Unmarshal(params, &initParams); err != nil {
+		fmt.Fprintf(os.Stderr, "flowlyt mcp: ignoring invalid initialize params: %v\n", err)
+	}
+
+	version := initParams.ProtocolVersion
+	if !supportedProtocolVersions[version] {
+		version = latestProtocolVersion
+	}
+
+	return map[string]interface{}{
+		"protocolVersion": version,
+		"capabilities": map[string]interface{}{
+			"tools": map[string]interface{}{},
+		},
+		"serverInfo": map[string]interface{}{
+			"name":    "flowlyt",
+			"version": s.version,
+		},
+	}
+}
+
+// ---- tools ----
+
+type toolDefinition struct {
+	Name        string                 `json:"name"`
+	Description string                 `json:"description"`
+	InputSchema map[string]interface{} `json:"inputSchema"`
+}
+
+var severityEnum = []string{
+	constants.SeverityInfo,
+	constants.SeverityLow,
+	constants.SeverityMedium,
+	constants.SeverityHigh,
+	constants.SeverityCritical,
+}
+
+func toolDefinitions() []toolDefinition {
+	return []toolDefinition{
+		{
+			Name: "scan_workflow",
+			Description: "Scan a single CI/CD workflow's YAML content for security issues. " +
+				"Use this when you have the workflow text in hand (from a file, a diff, or generated content) " +
+				"and want Flowlyt's findings without touching the filesystem.",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"workflow": map[string]interface{}{
+						"type":        "string",
+						"description": "Complete YAML content of the workflow to scan.",
+					},
+					"filename": map[string]interface{}{
+						"type":        "string",
+						"description": "Display name for the workflow, used in finding paths (default: workflow.yml).",
+					},
+					"platform": map[string]interface{}{
+						"type":        "string",
+						"enum":        []string{constants.PlatformGitHub, constants.PlatformGitLab},
+						"default":     constants.PlatformGitHub,
+						"description": "CI/CD platform the YAML belongs to.",
+					},
+					"min_severity": map[string]interface{}{
+						"type":        "string",
+						"enum":        severityEnum,
+						"description": "Only return findings at or above this severity (case-insensitive).",
+					},
+				},
+				"required":             []string{"workflow"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name: "scan_repo",
+			Description: "Scan a local repository's CI/CD workflows for security issues. " +
+				"Use this when you have a checkout on disk and want the same analysis Flowlyt's CLI performs, " +
+				"including a severity summary.",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"path": map[string]interface{}{
+						"type":        "string",
+						"description": "Path to the repository directory.",
+					},
+					"platform": map[string]interface{}{
+						"type":        "string",
+						"enum":        []string{constants.PlatformGitHub, constants.PlatformGitLab},
+						"default":     constants.PlatformGitHub,
+						"description": "CI/CD platform to look for (GitHub Actions or GitLab CI).",
+					},
+					"min_severity": map[string]interface{}{
+						"type":        "string",
+						"enum":        severityEnum,
+						"description": "Only return findings at or above this severity (case-insensitive).",
+					},
+				},
+				"required":             []string{"path"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name: "list_rules",
+			Description: "List the security rules Flowlyt can run, with their id, severity, category, platform, and description. " +
+				"Use this to decide which rules apply before scanning or to explain a finding's rule id.",
+			InputSchema: map[string]interface{}{
+				"type":                 "object",
+				"properties":           map[string]interface{}{},
+				"additionalProperties": false,
+			},
+		},
+	}
+}
+
+type toolContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type toolResult struct {
+	Content []toolContent `json:"content"`
+	IsError bool          `json:"isError,omitempty"`
+}
+
+func textResult(payload interface{}) toolResult {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return errorResult(fmt.Sprintf("failed to encode result: %v", err))
+	}
+	return toolResult{Content: []toolContent{{Type: "text", Text: string(data)}}}
+}
+
+func errorResult(message string) toolResult {
+	return toolResult{
+		Content: []toolContent{{Type: "text", Text: message}},
+		IsError: true,
+	}
+}
+
+func (s *Server) callTool(params json.RawMessage) (toolResult, *rpcError) {
+	var call struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if err := json.Unmarshal(params, &call); err != nil {
+		return toolResult{}, &rpcError{Code: -32602, Message: "Invalid params: " + err.Error()}
+	}
+	if len(call.Arguments) == 0 {
+		call.Arguments = json.RawMessage("{}")
+	}
+
+	switch call.Name {
+	case "scan_workflow":
+		return scanWorkflowTool(call.Arguments), nil
+	case "scan_repo":
+		return scanRepoTool(call.Arguments), nil
+	case "list_rules":
+		return listRulesTool(), nil
+	default:
+		return toolResult{}, &rpcError{Code: -32602, Message: "Unknown tool: " + call.Name}
+	}
+}
+
+type scanOutput struct {
+	Platform string               `json:"platform"`
+	File     string               `json:"file,omitempty"`
+	Path     string               `json:"path,omitempty"`
+	Files    int                  `json:"workflowsScanned,omitempty"`
+	Summary  report.ResultSummary `json:"summary"`
+	Findings []rules.Finding      `json:"findings"`
+}
+
+func scanWorkflowTool(args json.RawMessage) toolResult {
+	var input struct {
+		Workflow    string `json:"workflow"`
+		Filename    string `json:"filename"`
+		Platform    string `json:"platform"`
+		MinSeverity string `json:"min_severity"`
+	}
+	if err := json.Unmarshal(args, &input); err != nil {
+		return errorResult("invalid arguments: " + err.Error())
+	}
+	if strings.TrimSpace(input.Workflow) == "" {
+		return errorResult("workflow is required and must be non-empty YAML")
+	}
+
+	platform, err := normalizePlatform(input.Platform)
+	if err != nil {
+		return errorResult(err.Error())
+	}
+	filename := input.Filename
+	if filename == "" {
+		filename = "workflow.yml"
+	}
+
+	content := []byte(input.Workflow)
+	var workflow parser.WorkflowFile
+	if platform == constants.PlatformGitLab {
+		workflow, err = gitlab.ParseGitLabWorkflowContent(content, filename)
+	} else {
+		workflow = parser.WorkflowFile{Path: filename, Name: filename, Content: content}
+		err = parser.ParseWorkflowYAML(&workflow)
+	}
+	if err != nil {
+		return errorResult("failed to parse workflow: " + err.Error())
+	}
+
+	findings, err := executeRules([]parser.WorkflowFile{workflow}, platform)
+	if err != nil {
+		return errorResult(err.Error())
+	}
+	findings, err = filterBySeverity(findings, input.MinSeverity)
+	if err != nil {
+		return errorResult(err.Error())
+	}
+
+	return textResult(scanOutput{
+		Platform: platform,
+		File:     filename,
+		Summary:  report.CalculateSummary(findings),
+		Findings: findings,
+	})
+}
+
+func scanRepoTool(args json.RawMessage) toolResult {
+	var input struct {
+		Path        string `json:"path"`
+		Platform    string `json:"platform"`
+		MinSeverity string `json:"min_severity"`
+	}
+	if err := json.Unmarshal(args, &input); err != nil {
+		return errorResult("invalid arguments: " + err.Error())
+	}
+	if strings.TrimSpace(input.Path) == "" {
+		return errorResult("path is required")
+	}
+
+	platform, err := normalizePlatform(input.Platform)
+	if err != nil {
+		return errorResult(err.Error())
+	}
+
+	var workflows []parser.WorkflowFile
+	if platform == constants.PlatformGitLab {
+		workflows, err = gitlab.FindGitLabWorkflows(input.Path)
+	} else {
+		workflows, err = parser.FindWorkflows(input.Path)
+	}
+	if err != nil {
+		return errorResult("failed to load workflows: " + err.Error())
+	}
+
+	findings, err := executeRules(workflows, platform)
+	if err != nil {
+		return errorResult(err.Error())
+	}
+	findings, err = filterBySeverity(findings, input.MinSeverity)
+	if err != nil {
+		return errorResult(err.Error())
+	}
+
+	return textResult(scanOutput{
+		Platform: platform,
+		Path:     input.Path,
+		Files:    len(workflows),
+		Summary:  report.CalculateSummary(findings),
+		Findings: findings,
+	})
+}
+
+type ruleInfo struct {
+	ID          string         `json:"id"`
+	Severity    rules.Severity `json:"severity"`
+	Category    rules.Category `json:"category"`
+	Platform    rules.Platform `json:"platform"`
+	Description string         `json:"description"`
+}
+
+func listRulesTool() toolResult {
+	all := append(rules.StandardRules(), gitlab.GitLabRules()...)
+	infos := make([]ruleInfo, 0, len(all))
+	for _, rule := range all {
+		infos = append(infos, ruleInfo{
+			ID:          rule.ID,
+			Severity:    rule.Severity,
+			Category:    rule.Category,
+			Platform:    rule.Platform,
+			Description: rule.Description,
+		})
+	}
+	return textResult(infos)
+}
+
+// executeRules runs the rule engine over the given workflows and returns
+// deduplicated findings ordered by severity.
+func executeRules(workflows []parser.WorkflowFile, platform string) ([]rules.Finding, error) {
+	allRules := rules.StandardRules()
+	if platform == constants.PlatformGitLab {
+		allRules = append(allRules, gitlab.GitLabRules()...)
+	}
+	allRules = rules.FilterRulesByPlatform(allRules, rules.StringToPlatform(platform))
+
+	engine := rules.NewRuleEngine(nil)
+	var findings []rules.Finding
+	for _, workflow := range workflows {
+		findings = append(findings, engine.ExecuteRules(workflow, allRules)...)
+	}
+
+	findings = report.DeduplicateFindings(findings)
+	return report.SortFindingsBySeverity(findings), nil
+}
+
+func normalizePlatform(platform string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "", constants.PlatformGitHub:
+		return constants.PlatformGitHub, nil
+	case constants.PlatformGitLab:
+		return constants.PlatformGitLab, nil
+	default:
+		return "", fmt.Errorf("unsupported platform %q (use github or gitlab)", platform)
+	}
+}
+
+func filterBySeverity(findings []rules.Finding, minSeverity string) ([]rules.Finding, error) {
+	if strings.TrimSpace(minSeverity) == "" {
+		return findings, nil
+	}
+
+	threshold, ok := constants.SeverityLevels[strings.ToUpper(strings.TrimSpace(minSeverity))]
+	if !ok {
+		return nil, fmt.Errorf("invalid min_severity %q", minSeverity)
+	}
+
+	filtered := make([]rules.Finding, 0, len(findings))
+	for _, finding := range findings {
+		level, known := constants.SeverityLevels[string(finding.Severity)]
+		if !known || level >= threshold {
+			filtered = append(filtered, finding)
+		}
+	}
+	return filtered, nil
+}
