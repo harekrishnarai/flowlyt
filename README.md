@@ -26,6 +26,19 @@ See the [installation guide](https://docs.flowlyt.dev/getting-started/installati
 
 > **Upgrading?** [v2.3.1](https://github.com/harekrishnarai/flowlyt/releases/tag/v2.3.1) fixes empty stdin, GitLab `allow_failure`, Dependabot coverage in MCP and incomplete organization scans. Run `flowlyt --version` to check the binary on your `PATH`.
 
+### Install script (macOS / Linux)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/harekrishnarai/flowlyt/main/scripts/install.sh | sh
+```
+
+The script downloads the latest release for your platform, verifies its SHA-256 against `checksums.txt` and installs to `~/.local/bin` (override with `FLOWLYT_BIN_DIR`). Set `FLOWLYT_VERSION` to pin a release. Then configure your agents:
+
+```bash
+flowlyt setup        # install the agent skill and MCP config for detected clients
+flowlyt upgrade      # update the binary later
+```
+
 ### Homebrew (macOS / Linux)
 
 ```bash

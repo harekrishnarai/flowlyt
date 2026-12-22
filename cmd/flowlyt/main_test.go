@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -177,6 +178,115 @@ func TestIncompleteOrganizationFormats(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// captureStdout runs fn with os.Stdout redirected to a pipe.
+func captureStdout(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	runErr := fn()
+	_ = w.Close()
+	os.Stdout = old
+	data, readErr := io.ReadAll(r)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	return string(data), runErr
+}
+
+// setupTestContext builds a cli.Context carrying the setup flags.
+func setupTestContext(t *testing.T, app *cli.App, args ...string) *cli.Context {
+	t.Helper()
+	flags := flag.NewFlagSet("setup", flag.ContinueOnError)
+	flags.Bool("skill", false, "")
+	flags.Bool("mcp", false, "")
+	flags.Bool("upgrade", false, "")
+	flags.Bool("dry-run", false, "")
+	flags.Bool("yes", false, "")
+	var clients cli.StringSlice
+	flags.Var(&clients, "client", "")
+	if err := flags.Parse(args); err != nil {
+		t.Fatal(err)
+	}
+	ctx := cli.NewContext(app, flags, nil)
+	ctx.Context = context.Background()
+	return ctx
+}
+
+// The branded banner belongs to setup and upgrade only.
+func TestSetupCommandPrintsBanner(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	var out, errOut bytes.Buffer
+	app := &cli.App{Writer: &out, ErrWriter: &errOut, Reader: strings.NewReader("")}
+
+	if err := setupAction(setupTestContext(t, app, "--dry-run")); err != nil {
+		t.Fatalf("setup: %v\n%s", err, errOut.String())
+	}
+	for _, want := range []string{
+		"From Hare Krishna Rai (github.com/harekrishnarai)",
+		"version: ",
+		"commit: ",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("setup output missing %q:\n%s", want, out.String())
+		}
+	}
+}
+
+// mcp speaks JSON-RPC on stdout, so no banner may ever appear there.
+func TestMCPCommandHasNoBanner(t *testing.T) {
+	oldStdin := os.Stdin
+	empty, emptyWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = emptyWriter.Close()
+	os.Stdin = empty
+	defer func() {
+		os.Stdin = oldStdin
+		_ = empty.Close()
+	}()
+
+	output, err := captureStdout(t, func() error {
+		ctx := cli.NewContext(cli.NewApp(), flag.NewFlagSet("mcp", flag.ContinueOnError), nil)
+		ctx.Context = context.Background()
+		return mcpAction(ctx)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if output != "" {
+		t.Errorf("mcp wrote %q to stdout, want nothing", output)
+	}
+}
+
+// scan reports are machine-readable; the banner must stay off that path.
+func TestScanCommandHasNoBanner(t *testing.T) {
+	flags := flag.NewFlagSet("scan", flag.ContinueOnError)
+	flags.String("platform", "github", "")
+	flags.String("repo", "", "")
+	flags.String("url", "", "")
+	flags.String("workflow", "", "")
+	flags.String("output", "cli", "")
+	flags.String("output-file", "", "")
+	flags.String("min-severity", "LOW", "")
+	flags.String("fail-on", "", "")
+	flags.Float64("entropy-threshold", 4.5, "")
+	ctx := cli.NewContext(cli.NewApp(), flags, nil)
+	ctx.Context = context.Background()
+
+	output, err := captureStdout(t, func() error { return scanAction(ctx) })
+	if err == nil {
+		t.Fatal("expected an error for missing input")
+	}
+	if strings.Contains(output, "From Hare Krishna Rai") || strings.Contains(output, "FLOWLYT") {
+		t.Errorf("scan printed the banner: %q", output)
 	}
 }
 

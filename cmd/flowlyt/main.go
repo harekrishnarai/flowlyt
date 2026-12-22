@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -48,6 +49,7 @@ import (
 	"github.com/harekrishnarai/flowlyt/v2/pkg/policies"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/report"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/rules"
+	"github.com/harekrishnarai/flowlyt/v2/pkg/setup"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/suppress"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/taint"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/terminal"
@@ -55,6 +57,11 @@ import (
 )
 
 var version = constants.AppVersion
+
+// commit is the short VCS revision, overridable with
+// -ldflags "-X main.commit=<sha>". Source builds fall back to the revision the
+// Go toolchain embeds.
+var commit = "unknown"
 
 // exitCodeError lets a command request a specific process exit code without
 // being treated as an application error.
@@ -414,6 +421,54 @@ func main() {
 				Usage:  "Run as a Model Context Protocol (MCP) server over stdio",
 				Action: mcpAction,
 			},
+			{
+				Name:  "setup",
+				Usage: "Install the Flowlyt agent skill and MCP configuration, optionally upgrading",
+				Flags: []cli.Flag{
+					&cli.BoolFlag{
+						Name:  "skill",
+						Usage: "Install the Flowlyt agent skill only",
+					},
+					&cli.BoolFlag{
+						Name:  "mcp",
+						Usage: "Configure the Flowlyt MCP server only",
+					},
+					&cli.BoolFlag{
+						Name:  "upgrade",
+						Usage: "Also upgrade Flowlyt to the latest release",
+					},
+					&cli.BoolFlag{
+						Name:  "dry-run",
+						Usage: "Show planned changes without writing files",
+					},
+					&cli.BoolFlag{
+						Name:    "yes",
+						Aliases: []string{"y"},
+						Usage:   "Skip confirmation prompts",
+					},
+					&cli.StringSliceFlag{
+						Name:  "client",
+						Usage: "Client to configure: codex, opencode, claude-code, claude-desktop (repeatable or comma-separated)",
+					},
+				},
+				Action: setupAction,
+			},
+			{
+				Name:  "upgrade",
+				Usage: "Upgrade Flowlyt to the latest GitHub release",
+				Flags: []cli.Flag{
+					&cli.BoolFlag{
+						Name:  "check",
+						Usage: "Only check for a newer release",
+					},
+					&cli.BoolFlag{
+						Name:    "yes",
+						Aliases: []string{"y"},
+						Usage:   "Skip the confirmation prompt",
+					},
+				},
+				Action: upgradeAction,
+			},
 		},
 	}
 
@@ -459,6 +514,62 @@ func mcpAction(c *cli.Context) error {
 	// c.Context carries the signal context created in main, so an interrupt
 	// stops the server even while the client keeps stdin open.
 	return mcp.NewServer(os.Stdin, os.Stdout, version).ServeContext(c.Context)
+}
+
+// setupAction installs the agent skill and MCP configuration.
+func setupAction(c *cli.Context) error {
+	return setup.Run(c.Context, setup.Options{
+		Version: version,
+		Commit:  currentCommit(),
+		Skill:   c.Bool("skill"),
+		MCP:     c.Bool("mcp"),
+		Upgrade: c.Bool("upgrade"),
+		DryRun:  c.Bool("dry-run"),
+		Yes:     c.Bool("yes"),
+		Clients: c.StringSlice("client"),
+		Out:     c.App.Writer,
+		Err:     c.App.ErrWriter,
+		In:      c.App.Reader,
+	})
+}
+
+// upgradeAction checks for and installs the latest release.
+func upgradeAction(c *cli.Context) error {
+	return setup.Upgrade(c.Context, setup.UpgradeOptions{
+		Check:   c.Bool("check"),
+		Yes:     c.Bool("yes"),
+		Version: version,
+		Commit:  currentCommit(),
+		Out:     c.App.Writer,
+		Err:     c.App.ErrWriter,
+		In:      c.App.Reader,
+	})
+}
+
+// currentCommit reports the embedded VCS revision unless the linker set one.
+func currentCommit() string {
+	if commit != "" && commit != "unknown" {
+		return commit
+	}
+	return buildCommit()
+}
+
+// buildCommit extracts the short revision the Go toolchain embeds in builds
+// made from a VCS checkout.
+func buildCommit() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "unknown"
+	}
+	for _, setting := range info.Settings {
+		if setting.Key == "vcs.revision" && setting.Value != "" {
+			if len(setting.Value) > 7 {
+				return setting.Value[:7]
+			}
+			return setting.Value
+		}
+	}
+	return "unknown"
 }
 
 // loadAndOverrideConfig loads configuration and applies CLI flag overrides
