@@ -261,7 +261,7 @@ func ErrNoInputSpecified() *FlowlytError {
 		"input",
 		nil,
 		"Specify either --repo for local repository, --url for remote repository, or --workflow for single file",
-		"Use 'flowlyt --help' to see all available options",
+		"Use 'flowlyt scan --help' to see all scan options",
 	)
 }
 

@@ -21,7 +21,6 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/harekrishnarai/flowlyt/v2/pkg/github"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/linenum"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 )
@@ -463,98 +462,71 @@ func checkImpostorCommit(workflow parser.WorkflowFile) []Finding {
 }
 
 // checkStaleActionRefs detects actions referenced by outdated or non-existent versions
-func checkStaleActionRefs(workflow parser.WorkflowFile) []Finding {
-	var findings []Finding
-	lineMapper := linenum.NewLineMapper(workflow.Content)
-
-	// Create GitHub client for API calls
-	ghClient := github.NewClient()
-
-	// Deduplicate: same action@version at the same line can appear across multiple job contexts
-	// (e.g. matrix jobs sharing one step definition) — emit at most one finding per unique key.
-	seen := make(map[string]bool)
-
+func (m *actionMetadata) checkStaleActionRefs(workflow parser.WorkflowFile) []Finding {
+	type candidate struct {
+		ref             actionReference
+		action, version string
+	}
+	var candidates []candidate
+	releases := make(map[string]*actionResult[actionRelease])
 	for jobName, job := range workflow.Workflow.Jobs {
-		for stepIdx, step := range job.Steps {
-			if step.Uses == "" {
+		for i, step := range job.Steps {
+			action, version, ok := strings.Cut(step.Uses, "@")
+			if !ok || strings.Contains(version, "@") || pinnedAction.MatchString(step.Uses) {
 				continue
 			}
-
-			stepName := step.Name
-			if stepName == "" {
-				stepName = fmt.Sprintf("Step %d", stepIdx+1)
-			}
-
-			actionParts := strings.Split(step.Uses, "@")
-			if len(actionParts) != 2 {
+			ref, ok := parseActionReference(step.Uses, jobName, step.Name)
+			if !ok {
 				continue
 			}
-
-			actionName := actionParts[0]
-			currentVersion := actionParts[1]
-
-			// Skip local actions (e.g., ./.github/actions/my-action)
-			if strings.HasPrefix(actionName, "./") || strings.HasPrefix(actionName, "../") {
-				continue
+			if ref.stepName == "" {
+				ref.stepName = fmt.Sprintf("Step %d", i+1)
 			}
-
-			// Parse owner/repo from action name
-			ownerRepoParts := strings.Split(actionName, "/")
-			if len(ownerRepoParts) < 2 {
-				continue
-			}
-			owner := ownerRepoParts[0]
-			repo := ownerRepoParts[1]
-
-			// Skip if version is a SHA (40 character hex string)
-			if len(currentVersion) == 40 && isHexString(currentVersion) {
-				continue
-			}
-
-			// Fetch latest release from GitHub API
-			latestVersion, publishedAt, err := ghClient.GetLatestRelease(owner, repo)
-			if err != nil {
-				// Skip if we can't fetch latest release (private repos, rate limits, etc.)
-				continue
-			}
-
-			// Compare versions - flag if current is significantly outdated
-			isOutdated, severity := compareVersions(currentVersion, latestVersion, publishedAt)
-			if isOutdated {
-				pattern := linenum.FindPattern{
-					Key:   "uses",
-					Value: step.Uses,
-				}
-				lineResult := lineMapper.FindLineNumber(pattern)
-				lineNumber := 0
-				if lineResult != nil {
-					lineNumber = lineResult.LineNumber
-				}
-
-				// Deduplicate: matrix jobs share step definitions at the same line.
-				dedupKey := fmt.Sprintf("%s:%d", step.Uses, lineNumber)
-				if seen[dedupKey] {
-					continue
-				}
-				seen[dedupKey] = true
-
-				findings = append(findings, Finding{
-					RuleID:      "STALE_ACTION_REFS",
-					RuleName:    "Stale Action References",
-					Description: fmt.Sprintf("Action uses outdated version %s (latest: %s)", currentVersion, latestVersion),
-					Severity:    severity,
-					Category:    SupplyChain,
-					FilePath:    workflow.Path,
-					JobName:     jobName,
-					StepName:    stepName,
-					Evidence:    step.Uses,
-					Remediation: fmt.Sprintf("Update %s to %s", actionName, latestVersion),
-					LineNumber:  lineNumber,
+			if releases[ref.fullName] == nil {
+				releases[ref.fullName] = m.releases.start(m, ref.fullName, func() (actionRelease, error) {
+					tag, published, err := m.client.GetLatestRelease(ref.owner, ref.repo)
+					return actionRelease{tag, published}, err
 				})
 			}
+			candidates = append(candidates, candidate{ref, action, version})
 		}
 	}
 
+	var findings []Finding
+	seen := make(map[string]bool)
+	for _, c := range candidates {
+		latest, err := releases[c.ref.fullName].get()
+		if err != nil {
+			continue
+		}
+		outdated, severity := compareVersions(c.version, latest.version, latest.published)
+		if !outdated {
+			continue
+		}
+		line := 0
+		mapper := linenum.NewLineMapper(workflow.Content)
+		if result := mapper.FindLineNumber(linenum.FindPattern{Key: "uses", Value: c.ref.uses}); result != nil {
+			line = result.LineNumber
+		}
+		key := fmt.Sprintf("%s:%d", c.ref.uses, line)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		findings = append(findings, Finding{
+			RuleID:      "STALE_ACTION_REFS",
+			RuleName:    "Stale Action References",
+			Description: fmt.Sprintf("Action uses outdated version %s (latest: %s)", c.version, latest.version),
+			Severity:    severity,
+			Category:    SupplyChain,
+			FilePath:    workflow.Path,
+			JobName:     c.ref.jobName,
+			StepName:    c.ref.stepName,
+			Evidence:    c.ref.uses,
+			Remediation: fmt.Sprintf("Update %s to %s", c.action, latest.version),
+			LineNumber:  line,
+		})
+	}
 	return findings
 }
 

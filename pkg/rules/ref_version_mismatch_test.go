@@ -17,13 +17,92 @@ limitations under the License.
 package rules
 
 import (
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 )
 
-// The rule's tag-resolution step requires GitHub API access, so these tests
-// cover the offline half: extracting version claims from raw workflow source.
+type actionTransport struct {
+	mu    sync.Mutex
+	calls map[string]int
+}
+
+func (tr *actionTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	tr.mu.Lock()
+	tr.calls[req.URL.Path]++
+	tr.mu.Unlock()
+	status := http.StatusOK
+	var body string
+	switch req.URL.Path {
+	case "/repos/demo/tool":
+		body = `{"archived":true}`
+	case "/repos/demo/tool/releases/latest":
+		body = `{"tag_name":"v3.0.0"}`
+	case "/repos/demo/tool/commits/v2.0.0":
+		status, body = http.StatusNotFound, `{"message":"Not Found"}`
+	case "/repos/demo/tool/commits/2.0.0":
+		body = strings.Repeat("b", 40)
+	default:
+		return nil, fmt.Errorf("unexpected request %s", req.URL.Path)
+	}
+	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+}
+
+func TestActionMetadataPerScan(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "")
+	tr := &actionTransport{calls: make(map[string]int)}
+	original := http.DefaultTransport
+	http.DefaultTransport = tr
+	t.Cleanup(func() { http.DefaultTransport = original })
+	wf := parser.WorkflowFile{Content: []byte(`jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: demo/tool@v1
+      - uses: demo/tool/sub@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v2.0.0
+`)}
+	if err := parser.ParseWorkflowYAML(&wf); err != nil {
+		t.Fatal(err)
+	}
+	for scan := 1; scan <= 2; scan++ {
+		var workers sync.WaitGroup
+		for _, rule := range StandardRules() {
+			want := map[string]int{"ARCHIVED_ACTION_SOURCE": 2, "STALE_ACTION_REFS": 1, "REF_VERSION_MISMATCH": 1}[rule.ID]
+			if want == 0 {
+				continue
+			}
+			for _, path := range []string{"a.yml", "b.yml"} {
+				workers.Go(func() {
+					file := wf
+					file.Path = path
+					findings := rule.Check(file)
+					if len(findings) != want {
+						t.Errorf("%s: %s: %v", path, rule.ID, findings)
+					}
+					for _, finding := range findings {
+						if finding.FilePath != path || finding.LineNumber == 0 || finding.RuleID != rule.ID {
+							t.Errorf("wrong attribution %+v", finding)
+						}
+					}
+				})
+			}
+		}
+		workers.Wait()
+		if len(tr.calls) != 4 {
+			t.Fatalf("unexpected calls: %v", tr.calls)
+		}
+		for path, n := range tr.calls {
+			if n != scan {
+				t.Errorf("%s: got %d requests after %d scans", path, n, scan)
+			}
+		}
+	}
+}
 
 func TestExtractRefVersionClaims_BasicPinWithComment(t *testing.T) {
 	content := []byte(`name: CI
@@ -182,7 +261,7 @@ jobs:
 `),
 	}
 
-	if findings := checkRefVersionMismatch(wf); len(findings) != 0 {
+	if findings := CheckRefVersionMismatch(wf); len(findings) != 0 {
 		t.Fatalf("expected no findings when no SHA pins carry version comments, got %d", len(findings))
 	}
 }

@@ -30,6 +30,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // Kind distinguishes the two classes of agent configuration.
@@ -162,46 +163,77 @@ var skippedDirectories = map[string]bool{
 // manifest must not hide the rest.
 func Discover(repoPath string) ([]File, error) {
 	var files []File
-
-	err := filepath.WalkDir(repoPath, func(path string, entry os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.IsDir() {
-			if path != repoPath && skippedDirectories[entry.Name()] {
-				return filepath.SkipDir
+	var firstErr error
+	var mu sync.Mutex
+	var walks sync.WaitGroup
+	// Delegate independent subtrees when a slot is free. Never block a
+	// directory worker waiting for a child to acquire its parent's slot.
+	slots := make(chan struct{}, 7)
+	var walk func(string)
+	walk = func(root string) {
+		err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+			if err != nil {
+				return err
 			}
+			if entry.IsDir() {
+				if path == root {
+					return nil
+				}
+				if skippedDirectories[entry.Name()] {
+					return filepath.SkipDir
+				}
+				select {
+				case slots <- struct{}{}:
+					walks.Go(func() {
+						walk(path)
+						<-slots
+					})
+					return filepath.SkipDir
+				default:
+					return nil
+				}
+			}
+			if !entry.Type().IsRegular() || !IsAgentConfigPath(path) {
+				return nil
+			}
+
+			content, readErr := os.ReadFile(path) //nolint:gosec // G304 excluded: path comes from the operator-supplied repo root
+			if readErr != nil {
+				return nil //nolint:nilerr // unreadable file: skip it, one bad file must not abort discovery
+			}
+
+			rel, relErr := filepath.Rel(repoPath, path)
+			if relErr != nil {
+				rel = path
+			}
+
+			file, parseErr := ParseContent(rel, content)
+			if parseErr != nil {
+				return nil //nolint:nilerr // malformed file: skip it, one bad file must not abort discovery
+			}
+			// A generic *mcp*.json that declares no servers is not a manifest;
+			// known manifest names are kept even when empty.
+			if file.Kind == KindMCP && len(file.Servers) == 0 && !mcpFilenames[strings.ToLower(filepath.Base(rel))] {
+				return nil
+			}
+
+			mu.Lock()
+			files = append(files, file)
+			mu.Unlock()
 			return nil
+		})
+		if err != nil {
+			mu.Lock()
+			if firstErr == nil {
+				firstErr = err
+			}
+			mu.Unlock()
 		}
-		if !IsAgentConfigPath(path) {
-			return nil
-		}
-
-		content, readErr := os.ReadFile(path) //nolint:gosec // G304 excluded: path comes from the operator-supplied repo root
-		if readErr != nil {
-			return nil //nolint:nilerr // unreadable file: skip it, one bad file must not abort discovery
-		}
-
-		rel, relErr := filepath.Rel(repoPath, path)
-		if relErr != nil {
-			rel = path
-		}
-
-		file, parseErr := ParseContent(rel, content)
-		if parseErr != nil {
-			return nil //nolint:nilerr // malformed file: skip it, one bad file must not abort discovery
-		}
-		// A generic *mcp*.json that declares no servers is not a manifest;
-		// known manifest names are kept even when empty.
-		if file.Kind == KindMCP && len(file.Servers) == 0 && !mcpFilenames[strings.ToLower(filepath.Base(rel))] {
-			return nil
-		}
-
-		files = append(files, file)
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("discovering agent configuration in %s: %w", repoPath, err)
+	}
+	walk(repoPath)
+	walks.Wait()
+	if firstErr != nil {
+		return nil, fmt.Errorf("discovering agent configuration in %s: %w", repoPath, firstErr)
 	}
 
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })

@@ -24,13 +24,12 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/term"
-
 	"github.com/harekrishnarai/flowlyt/v2/pkg/config"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/policies"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/rules"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/shell"
+	"github.com/harekrishnarai/flowlyt/v2/pkg/terminal"
 )
 
 // ProcessorConfig contains configuration for concurrent processing
@@ -81,19 +80,19 @@ type WorkflowResult struct {
 
 // ProgressReporter handles progress reporting during concurrent processing
 type ProgressReporter struct {
-	Total        int
-	Completed    int
-	mutex        sync.RWMutex
-	showProgress bool
+	Total     int
+	Completed int
+	mutex     sync.RWMutex
+	progress  *terminal.Terminal
 }
 
 // NewProgressReporter creates a new progress reporter
 func NewProgressReporter(total int, showProgress bool) *ProgressReporter {
-	return &ProgressReporter{
-		Total:        total,
-		Completed:    0,
-		showProgress: showProgress,
+	pr := &ProgressReporter{Total: total}
+	if showProgress {
+		pr.progress = terminal.New(os.Stderr, os.Stderr)
 	}
+	return pr
 }
 
 // Update increments the completed count and reports progress
@@ -105,16 +104,18 @@ func (pr *ProgressReporter) Update(workflowName string) {
 
 	// Progress is a status line, never part of the report: write it to stderr
 	// and only when stderr is a terminal, so it cannot pollute piped output.
-	if pr.showProgress && term.IsTerminal(int(os.Stderr.Fd())) {
+	if pr.progress != nil && pr.progress.IsTTY() {
 		percentage := 0.0
 		if pr.Total > 0 {
 			percentage = float64(pr.Completed) / float64(pr.Total) * 100
 		}
-		fmt.Fprintf(os.Stderr, "\r🔍 Analyzing workflows... [%d/%d] (%.1f%%) - %s",
+		line := fmt.Sprintf("Analyzing workflows [%d/%d] (%.1f%%)  %q",
 			pr.Completed, pr.Total, percentage, workflowName)
+		pr.progress.ClearLine()
+		pr.progress.Print(terminal.TruncateDisplay(line, pr.progress.Width()-1, "..."))
 
 		if pr.Completed == pr.Total {
-			fmt.Fprintln(os.Stderr) // New line when complete
+			pr.progress.Println("")
 		}
 	}
 }

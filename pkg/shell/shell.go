@@ -22,6 +22,7 @@ import (
 
 	"mvdan.cc/sh/v3/syntax"
 
+	"github.com/harekrishnarai/flowlyt/v2/pkg/analysis/jobgraph"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/rules"
 )
@@ -93,15 +94,13 @@ func (a *Analyzer) Analyze(workflow parser.WorkflowFile) []rules.Finding {
 func (a *Analyzer) checkEvalUsage(workflow parser.WorkflowFile) []rules.Finding {
 	var findings []rules.Finding
 
-	evalRegex := regexp.MustCompile(`(?:^|\s+)eval\s+`)
-
 	for jobName, job := range workflow.Workflow.Jobs {
 		for _, step := range job.Steps {
 			if step.Run == "" {
 				continue
 			}
 
-			if evalRegex.MatchString(step.Run) {
+			if jobgraph.HasShellEval(step.Run) {
 				findings = append(findings, rules.Finding{
 					RuleID:      "SHELL_EVAL_USAGE",
 					RuleName:    "Dangerous eval Usage",

@@ -6,6 +6,19 @@ import (
 	"time"
 )
 
+func TestShellEvalPosition(t *testing.T) {
+	for _, script := range []string{`nix eval "$TARGET"`, `echo "eval $X"`, `X="$(nix eval '${{ inputs.target }}')"`} {
+		if HasShellEval(script) {
+			t.Errorf("eval is not a shell command: %s", script)
+		}
+	}
+	for _, script := range []string{`eval "$X"`, `build && eval "$X"`, `x=$(eval "$X")`, `builtin eval "$X"`, `bash -c 'eval "$X"'`} {
+		if !HasShellEval(script) {
+			t.Errorf("missed eval: %s", script)
+		}
+	}
+}
+
 func analyze(t *testing.T, yaml string) []Flow {
 	t.Helper()
 	return NewAnalyzer(Build(parse(t, yaml))).Analyze()

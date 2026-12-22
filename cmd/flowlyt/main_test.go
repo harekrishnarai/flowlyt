@@ -219,7 +219,6 @@ func setupTestContext(t *testing.T, app *cli.App, args ...string) *cli.Context {
 	return ctx
 }
 
-// The branded banner belongs to setup and upgrade only.
 func TestSetupCommandPrintsBanner(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	var out, errOut bytes.Buffer
@@ -266,46 +265,76 @@ func TestMCPCommandHasNoBanner(t *testing.T) {
 	}
 }
 
-// --help is documentation, not a branded command; the banner stays off it.
-func TestHelpHasNoBanner(t *testing.T) {
-	var out bytes.Buffer
-	app := &cli.App{
-		Name:   "flowlyt",
-		Writer: &out,
-		Commands: []*cli.Command{
-			{Name: "scan", Usage: "scan"},
-			{Name: "mcp", Usage: "mcp"},
-		},
-	}
-	if err := app.Run([]string{"flowlyt", "--help"}); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(out.String(), "From Hare Krishna Rai") || strings.Contains(out.String(), "FLOWLYT") {
-		t.Errorf("help printed the banner:\n%s", out.String())
+func TestRedirectedHelpAndVersion(t *testing.T) {
+	for _, args := range [][]string{{"flowlyt"}, {"flowlyt", "--help"}, {"flowlyt", "-v"}, {"flowlyt", "--version"}} {
+		out, err := captureStdout(t, func() error { return runCLI(t.Context(), args) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if args[len(args)-1] == "-v" || args[len(args)-1] == "--version" {
+			if out != "flowlyt version "+version+"\n" {
+				t.Errorf("unexpected redirected version %q", out)
+			}
+		} else if !strings.Contains(out, "Hare Krishna Rai") || !strings.Contains(out, "scan --help") {
+			t.Errorf("missing author or scan help: %s", out)
+		}
 	}
 }
 
-// scan reports are machine-readable; the banner must stay off that path.
-func TestScanCommandHasNoBanner(t *testing.T) {
-	flags := flag.NewFlagSet("scan", flag.ContinueOnError)
-	flags.String("platform", "github", "")
-	flags.String("repo", "", "")
-	flags.String("url", "", "")
-	flags.String("workflow", "", "")
-	flags.String("output", "cli", "")
-	flags.String("output-file", "", "")
-	flags.String("min-severity", "LOW", "")
-	flags.String("fail-on", "", "")
-	flags.Float64("entropy-threshold", 4.5, "")
-	ctx := cli.NewContext(cli.NewApp(), flags, nil)
-	ctx.Context = context.Background()
-
-	output, err := captureStdout(t, func() error { return scanAction(ctx) })
-	if err == nil {
-		t.Fatal("expected an error for missing input")
+func TestAgentDiscoveryDoesNotHideBrokenWorkflow(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("HOME", dir)
+	if err := os.WriteFile(".mcp.json", []byte(`{"mcpServers":{"demo":{"command":"npx","args":["demo"]}}}`), 0600); err != nil {
+		t.Fatal(err)
 	}
-	if strings.Contains(output, "From Hare Krishna Rai") || strings.Contains(output, "FLOWLYT") {
-		t.Errorf("scan printed the banner: %q", output)
+	scan := func() error { return runCLI(t.Context(), []string{"flowlyt", "scan", ".", "-o", "json"}) }
+	out, err := captureStdout(t, scan)
+	var result report.ScanResultReport
+	if err != nil || json.Unmarshal([]byte(out), &result) != nil || result.WorkflowsCount != 0 || result.Summary.Total == 0 {
+		t.Fatalf("agent-only scan: %v, %s", err, out)
+	}
+	if err := os.MkdirAll(".github/workflows", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(".github/workflows/ci.yml", []byte("jobs: ["), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := captureStdout(t, scan); err == nil || !strings.Contains(err.Error(), "unparseable workflow") {
+		t.Fatalf("broken workflow hidden by agent config: %v", err)
+	}
+}
+
+func TestScanDirectory(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("HOME", dir)
+	if err := os.MkdirAll(".github/workflows", 0755); err != nil {
+		t.Fatal(err)
+	}
+	const workflow = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
+	if err := os.WriteFile(".github/workflows/ci.yml", []byte(workflow), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"scan", "--output", "json"}, {"scan", ".", "-o", "json"},
+		{"s", "-o", "json", "."}, {"scan", "--repo", ".", "-o", "json"},
+	} {
+		out, err := captureStdout(t, func() error {
+			return runCLI(t.Context(), append([]string{"flowlyt"}, args...))
+		})
+		var result report.ScanResultReport
+		if err != nil || json.Unmarshal([]byte(out), &result) != nil || result.WorkflowsCount != 1 || result.Summary.Total == 0 {
+			t.Fatalf("%v: %v, expected one scanned workflow with findings: %s", args, err, out)
+		}
+	}
+	for _, args := range [][]string{
+		{".", "."}, {".", "--repo", "."}, {"--workflow", "-", "."}, {".", "--url", "https://github.com/example/project"},
+		{"--repo", ""}, {"", "--output", "json"}, {".", "--bad-flag"},
+	} {
+		if err := runCLI(t.Context(), append([]string{"flowlyt", "scan"}, args...)); err == nil {
+			t.Errorf("accepted invalid target or flags: %v", args)
+		}
 	}
 }
 

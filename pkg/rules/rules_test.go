@@ -469,9 +469,27 @@ jobs:
 	}
 }
 
-// TestShellScriptLocalVars verifies that SHELL_SCRIPT_ISSUES does not fire
-// on locally-assigned variables in safe positions, and does fire on variables
-// in dangerous positions.
+func TestRecursiveRemovalTargets(t *testing.T) {
+	rule := findRule(t, "SHELL_SCRIPT_ISSUES")
+	for command, want := range map[string]bool{
+		`sudo rm -rf /usr/share/dotnet /opt/ghc`: false,
+		`echo "rm -rf /"`:                        false,
+		`rm -rf /`:                               true,
+		`sudo rm -fr /tmp/cache /*`:              true,
+		`rm --recursive --force -- "/"`:          true,
+		`rm -rf "/$DIR"`:                         true,
+	} {
+		wf := makeWorkflow(t, "jobs:\n  build:\n    steps:\n      - run: |\n          "+command+"\n")
+		got := false
+		for _, finding := range rule.Check(wf) {
+			got = got || finding.Severity == rules.Critical
+		}
+		if got != want {
+			t.Errorf("%s: critical = %v, want %v", command, got, want)
+		}
+	}
+}
+
 func TestShellScriptLocalVars(t *testing.T) {
 	rule := findRule(t, "SHELL_SCRIPT_ISSUES")
 
@@ -526,9 +544,7 @@ jobs:
 	}
 }
 
-// TestShellScriptQuotedVarFileOp verifies that double-quoted variables in file-op
-// commands do not produce unquoted-var findings, while unquoted file-op vars and
-// quoted exec/network commands still fire.
+// Quoting prevents splitting, not evaluation or destination control.
 func TestShellScriptQuotedVarFileOp(t *testing.T) {
 	rule := findRule(t, "SHELL_SCRIPT_ISSUES")
 
@@ -563,19 +579,34 @@ jobs:
 		t.Error(`mv "$OLD" "$NEW" should NOT produce unquoted-var finding`)
 	}
 
+	for _, line := range []string{
+		`cp "$RUNNER_TEMP/cef/browser-$VERSION-$ARCH.tar.zst" "$RUNNER_TEMP/out"`,
+		`tar -xf "${DIR}/data-${VERSION}.tgz"`, `rm 'literal-$FILE'`,
+		`DATA="$(nix eval "${UPDATERS}.meta" --json)"`,
+		`if output=$(nix eval ".#packages.$system.$pkg" --raw); then echo ok; fi`,
+		`curl -o archive "https://example.org/download/$file.tar.xz"`,
+	} {
+		if hasUnquotedVarFinding(line) {
+			t.Errorf("unexpected unquoted variable: %s", line)
+		}
+	}
+	for _, line := range []string{`cp "$DIR"/$NAME "$OUT"`, `mv "${DIR}/$NAME" ${OUT}`, `rm "prefix"$DIR`} {
+		if !hasUnquotedVarFinding(line) {
+			t.Errorf("missed unquoted variable: %s", line)
+		}
+	}
+
 	// File-op with unquoted var — still fires.
 	if !hasUnquotedVarFinding(`rm $DIR`) {
 		t.Error(`rm $DIR SHOULD produce unquoted-var finding`)
 	}
 
-	// Execution command with quoted var — still fires (eval is never safe).
-	if !hasUnquotedVarFinding(`eval "$CMD"`) {
-		t.Error(`eval "$CMD" SHOULD produce unquoted-var finding`)
-	}
-
-	// Network command with quoted var — still fires.
-	if !hasUnquotedVarFinding(`curl "$URL"`) {
-		t.Error(`curl "$URL" SHOULD produce unquoted-var finding`)
+	for line, risk := range map[string]string{`eval "$CMD"`: "Use of eval", `curl "$URL"`: "network command"} {
+		wf := makeWorkflow(t, "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: "+line+"\n")
+		findings := rule.Check(wf)
+		if len(findings) != 1 || !strings.Contains(findings[0].Description, risk) {
+			t.Errorf("expected %q rather than a quoting warning for %s, got %+v", risk, line, findings)
+		}
 	}
 }
 

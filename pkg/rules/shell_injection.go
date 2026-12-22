@@ -18,6 +18,7 @@ package rules
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/harekrishnarai/flowlyt/v2/pkg/linenum"
@@ -35,152 +36,59 @@ func CheckShellInjectionVulnerabilities(workflow parser.WorkflowFile) []Finding 
 	return findings
 }
 
-// checkShellInjectionVulnerabilities detects shell injection vulnerabilities in scripts
+var shellInjectionPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`eval.*\$\{\{\s*(github\.event\.(issue\.(title|body)|pull_request\.(title|body)|comment\.body)|github\.head_ref)`),
+	regexp.MustCompile(`(bash|sh|zsh)\s+-c\s+["'].*\$\{\{\s*(github\.event\.(issue|pull_request|comment)|github\.head_ref)`),
+	regexp.MustCompile(`echo.*\$\{\{\s*(github\.event\.(issue|pull_request|comment)|github\.head_ref).*\|\s*(bash|sh|zsh)`),
+}
+var shellSubstitution = regexp.MustCompile(`\$\([^)]*\$\{\{\s*github\.event\.[^}]*\}\}[^)]*\)`)
+var shellPipes = []*regexp.Regexp{
+	regexp.MustCompile(`curl.*\|.*bash`),
+	regexp.MustCompile(`wget.*\|.*sh`),
+	regexp.MustCompile(`echo.*\|.*sh`),
+	regexp.MustCompile(`printf.*\|.*bash`),
+}
+
 func checkShellInjectionVulnerabilities(workflow parser.WorkflowFile) []Finding {
 	var findings []Finding
-	lineMapper := linenum.NewLineMapper(workflow.Content)
-
-	// More specific patterns for shell injection detection that avoid common false positives
-	shellInjectionPatterns := []string{
-		// Eval with direct user input (high risk)
-		`eval.*\$\{\{\s*(github\.event\.(issue\.(title|body)|pull_request\.(title|body)|comment\.body)|github\.head_ref)`,
-		// Direct command execution with user-controlled input
-		`(bash|sh|zsh)\s+-c\s+["'].*\$\{\{\s*(github\.event\.(issue|pull_request|comment)|github\.head_ref)`,
-		// Dangerous piping of user input to shell
-		`echo.*\$\{\{\s*(github\.event\.(issue|pull_request|comment)|github\.head_ref).*\|\s*(bash|sh|zsh)`,
-	}
-
-	// Less specific patterns that might have legitimate use but still worth flagging
-	potentialPatterns := []string{
-		// Command substitution with any user input (medium risk)
-		`\$\([^)]*\$\{\{\s*github\.event\.[^}]*\}\}[^)]*\)`,
-	}
-
-	// Compile patterns
-	var compiledHighRiskPatterns []*regexp.Regexp
-	var compiledMediumRiskPatterns []*regexp.Regexp
-
-	for _, pattern := range shellInjectionPatterns {
-		if compiled, err := regexp.Compile(pattern); err == nil {
-			compiledHighRiskPatterns = append(compiledHighRiskPatterns, compiled)
-		}
-	}
-
-	for _, pattern := range potentialPatterns {
-		if compiled, err := regexp.Compile(pattern); err == nil {
-			compiledMediumRiskPatterns = append(compiledMediumRiskPatterns, compiled)
-		}
-	}
-
-	// Check each job
 	for jobName, job := range workflow.Workflow.Jobs {
 		for stepIdx, step := range job.Steps {
-			stepName := step.Name
-			if stepName == "" {
-				stepName = "Step " + string(rune('1'+stepIdx))
+			if !strings.Contains(step.Run, "${{") {
+				continue
 			}
-
-			if step.Run != "" {
-				// Check high-risk patterns first
-				for _, pattern := range compiledHighRiskPatterns {
-					if pattern.MatchString(step.Run) {
-						pattern := linenum.FindPattern{
-							Key:   "run",
-							Value: step.Run,
-						}
-						lineResult := lineMapper.FindLineNumber(pattern)
-						lineNumber := 0
-						if lineResult != nil {
-							lineNumber = lineResult.LineNumber
-						}
-
-						findings = append(findings, Finding{
-							RuleID:      "SHELL_INJECTION",
-							RuleName:    "Shell Injection Vulnerability",
-							Description: "The script contains shell injection vulnerability where user input is executed directly in shell context",
-							Severity:    Critical,
-							Category:    InjectionAttack,
-							FilePath:    workflow.Path,
-							JobName:     jobName,
-							StepName:    stepName,
-							Evidence:    step.Run,
-							Remediation: "Sanitize user input or use environment variables instead of direct interpolation in shell commands",
-							LineNumber:  lineNumber,
-						})
-					}
+			add := func(name, description, remediation string, severity Severity) {
+				stepName := step.Name
+				if stepName == "" {
+					stepName = "Step " + strconv.Itoa(stepIdx+1)
 				}
-
-				// Check medium-risk patterns
-				for _, pattern := range compiledMediumRiskPatterns {
-					if pattern.MatchString(step.Run) {
-						pattern := linenum.FindPattern{
-							Key:   "run",
-							Value: step.Run,
-						}
-						lineResult := lineMapper.FindLineNumber(pattern)
-						lineNumber := 0
-						if lineResult != nil {
-							lineNumber = lineResult.LineNumber
-						}
-
-						findings = append(findings, Finding{
-							RuleID:      "SHELL_INJECTION",
-							RuleName:    "Shell Injection Vulnerability",
-							Description: "The script contains potential shell injection where GitHub Actions expressions are used in command substitution",
-							Severity:    High,
-							Category:    InjectionAttack,
-							FilePath:    workflow.Path,
-							JobName:     jobName,
-							StepName:    stepName,
-							Evidence:    step.Run,
-							Remediation: "Use environment variables or validate input before using in command substitution",
-							LineNumber:  lineNumber,
-						})
-					}
+				findings = append(findings, Finding{
+					RuleID: "SHELL_INJECTION", RuleName: name, Description: description,
+					Severity: severity, Category: InjectionAttack, FilePath: workflow.Path,
+					JobName: jobName, StepName: stepName, Evidence: step.Run,
+					Remediation: remediation, LineNumber: findLineNumberWithMapper(workflow, "run", step.Run),
+				})
+			}
+			for _, pattern := range shellInjectionPatterns {
+				if pattern.MatchString(step.Run) {
+					add("Shell Injection Vulnerability",
+						"The script contains shell injection vulnerability where user input is executed directly in shell context",
+						"Sanitize user input or use environment variables instead of direct interpolation in shell commands", Critical)
 				}
-
-				// Check for dangerous command patterns
-				dangerousCommands := []string{
-					`curl.*\|.*bash`,
-					`wget.*\|.*sh`,
-					`echo.*\|.*sh`,
-					`printf.*\|.*bash`,
-				}
-
-				for _, cmdPattern := range dangerousCommands {
-					if matched, _ := regexp.MatchString(cmdPattern, step.Run); matched {
-						// Check if it contains user input
-						if strings.Contains(step.Run, "${{") {
-							pattern := linenum.FindPattern{
-								Key:   "run",
-								Value: step.Run,
-							}
-							lineResult := lineMapper.FindLineNumber(pattern)
-							lineNumber := 0
-							if lineResult != nil {
-								lineNumber = lineResult.LineNumber
-							}
-
-							findings = append(findings, Finding{
-								RuleID:      "SHELL_INJECTION",
-								RuleName:    "Dangerous Shell Command with User Input",
-								Description: "The script executes potentially dangerous shell commands with user-controlled input",
-								Severity:    High,
-								Category:    InjectionAttack,
-								FilePath:    workflow.Path,
-								JobName:     jobName,
-								StepName:    stepName,
-								Evidence:    step.Run,
-								Remediation: "Avoid piping user input directly to shell interpreters; validate and sanitize input first",
-								LineNumber:  lineNumber,
-							})
-						}
-					}
+			}
+			if shellSubstitution.MatchString(step.Run) {
+				add("Shell Injection Vulnerability",
+					"The script contains potential shell injection where GitHub Actions expressions are used in command substitution",
+					"Use environment variables or validate input before using in command substitution", High)
+			}
+			for _, pipe := range shellPipes {
+				if pipe.MatchString(step.Run) {
+					add("Dangerous Shell Command with User Input",
+						"The script executes potentially dangerous shell commands with user-controlled input",
+						"Avoid piping user input directly to shell interpreters; validate and sanitize input first", High)
 				}
 			}
 		}
 	}
-
 	return findings
 }
 
@@ -265,7 +173,7 @@ func checkScriptInjectionVulnerabilities(workflow parser.WorkflowFile) []Finding
 		for stepIdx, step := range job.Steps {
 			stepName := step.Name
 			if stepName == "" {
-				stepName = "Step " + string(rune('1'+stepIdx))
+				stepName = "Step " + strconv.Itoa(stepIdx+1)
 			}
 
 			// Check for dangerous script injection in github-script action

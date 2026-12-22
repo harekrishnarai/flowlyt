@@ -20,6 +20,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -122,20 +123,69 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// Keep redirected --version byte-for-byte compatible with release tooling.
+	if terminal.IsTerminalWriter(os.Stdout) {
+		help := cli.HelpPrinter
+		cli.HelpPrinter = func(w io.Writer, template string, data any) {
+			setup.PrintBanner(terminal.New(w, os.Stderr), version, currentCommit())
+			help(w, template, data)
+		}
+		cli.VersionPrinter = func(c *cli.Context) {
+			setup.PrintBanner(terminal.New(c.App.Writer, c.App.ErrWriter), version, currentCommit())
+		}
+	}
+
+	if err := runCLI(ctx, os.Args); err != nil {
+		var exitErr *exitCodeError
+		switch {
+		case stderrors.As(err, &exitErr):
+			// A non-zero exit requested by a flag (e.g. --fail-on) is not an
+			// application failure, so it is reported through the exit code only.
+			exitCode = exitErr.code
+		case stderrors.Is(err, context.Canceled):
+			// Interrupted: cleanup has already run, report the conventional code.
+			exitCode = 130
+		case stderrors.Is(err, syscall.EPIPE):
+			// The consumer closed the pipe; nothing left to report.
+			exitCode = 0
+		default:
+			var flowlytErr *errors.FlowlytError
+			if stderrors.As(err, &flowlytErr) {
+				fmt.Fprintf(os.Stderr, "%s\n", flowlytErr.UserFriendlyMessage())
+			} else {
+				fmt.Fprintf(os.Stderr, "flowlyt: error: %v\n", err)
+			}
+			exitCode = 1
+		}
+	}
+}
+
+func runCLI(ctx context.Context, args []string) error {
+	// urfave stops at the first positional. Keep flags after `scan .` active,
+	// especially --fail-on and machine output options.
+	var directory string
+	if len(args) > 3 && (args[1] == "scan" || args[1] == "s") && !strings.HasPrefix(args[2], "-") {
+		directory = args[2]
+		if directory == "" {
+			return errors.ErrNoInputSpecified()
+		}
+		args = append(args[:2:2], args[3:]...)
+	}
+
 	app := &cli.App{
-		Name:    constants.AppName,
-		Version: version,
-		Usage:   constants.AppUsage,
-		Authors: []*cli.Author{
-			{
-				Name: "Flowlyt Team",
-			},
-		},
+		Name:        constants.AppName,
+		Version:     version,
+		Usage:       constants.AppUsage,
+		Authors:     []*cli.Author{{Name: "Hare Krishna Rai"}},
+		Description: "Run 'flowlyt scan .' to scan this repository. Use 'flowlyt scan --help' for all scan flags, including --output, --fail-on, --baseline and --max-workers.",
 		Commands: []*cli.Command{
 			{
-				Name:    "scan",
-				Aliases: []string{"s"},
-				Usage:   "Scan repository or workflow files for security issues",
+				Name:      "scan",
+				Aliases:   []string{"s"},
+				Usage:     "Scan a repository or workflow for security issues",
+				ArgsUsage: "[directory]",
+				Description: "Defaults to the current directory. Choose one directory, --repo, --url or --workflow.\n" +
+					"Examples:\n  flowlyt scan . --fail-on HIGH\n  flowlyt scan --workflow - --output json",
 				Flags: []cli.Flag{
 					&cli.StringFlag{
 						Name:    "config",
@@ -161,7 +211,7 @@ func main() {
 					&cli.StringFlag{
 						Name:    "workflow",
 						Aliases: []string{"w"},
-						Usage:   "Specific workflow file to scan",
+						Usage:   "Workflow file to scan, or - for stdin",
 					},
 					&cli.StringFlag{
 						Name:    "github-token",
@@ -202,13 +252,13 @@ func main() {
 					&cli.Float64Flag{
 						Name:    "entropy-threshold",
 						Aliases: []string{"entropy"},
-						Usage:   "Entropy threshold for secret detection",
+						Usage:   "Legacy option: validated but not used for detection",
 						Value:   constants.DefaultEntropyThreshold,
 					},
 					&cli.BoolFlag{
 						Name:    "ignore-errors",
 						Aliases: []string{"ie"},
-						Usage:   "Continue scanning even if errors occur",
+						Usage:   "Legacy option: does not change error handling",
 					},
 					&cli.BoolFlag{
 						Name:    "verbose",
@@ -261,19 +311,19 @@ func main() {
 					},
 					&cli.BoolFlag{
 						Name:  "enable-policy-enforcement",
-						Usage: "Enable advanced policy enforcement and compliance checking",
+						Usage: "Legacy option: does not enforce policies",
 					},
 					&cli.StringFlag{
 						Name:  "policy-config",
-						Usage: "Path to enterprise policy configuration file",
+						Usage: "Legacy option: no policy file is loaded",
 					},
 					&cli.StringFlag{
 						Name:  "compliance-frameworks",
-						Usage: "Comma-separated list of compliance frameworks to evaluate (pci-dss,sox,nist)",
+						Usage: "Legacy option: no compliance frameworks are evaluated",
 					},
 					&cli.BoolFlag{
 						Name:  "policy-report",
-						Usage: "Generate detailed policy compliance report",
+						Usage: "Legacy option: no policy report is generated",
 					},
 					&cli.StringFlag{
 						Name:  "ai",
@@ -316,7 +366,7 @@ func main() {
 						Usage: "Apply the AI's suggested severity to findings it verifies",
 					},
 				},
-				Action: scanAction,
+				Action: func(c *cli.Context) error { return scanAction(c, directory) },
 			},
 			{
 				Name:    "analyze-org",
@@ -509,34 +559,31 @@ func main() {
 	}
 
 	installUsageErrorHandler(app)
-
-	if err := app.RunContext(ctx, os.Args); err != nil {
-		var exitErr *exitCodeError
-		switch {
-		case stderrors.As(err, &exitErr):
-			// A non-zero exit requested by a flag (e.g. --fail-on) is not an
-			// application failure, so it is reported through the exit code only.
-			exitCode = exitErr.code
-		case stderrors.Is(err, context.Canceled):
-			// Interrupted: cleanup has already run, report the conventional code.
-			exitCode = 130
-		case stderrors.Is(err, syscall.EPIPE):
-			// The consumer closed the pipe; nothing left to report.
-			exitCode = 0
-		default:
-			var flowlytErr *errors.FlowlytError
-			if stderrors.As(err, &flowlytErr) {
-				fmt.Fprintf(os.Stderr, "%s\n", flowlytErr.UserFriendlyMessage())
-			} else {
-				fmt.Fprintf(os.Stderr, "flowlyt: error: %v\n", err)
-			}
-			exitCode = 1
-		}
-	}
+	return app.RunContext(ctx, args)
 }
 
-// scanAction handles the scan command
-func scanAction(c *cli.Context) error {
+func scanAction(c *cli.Context, directory string) error {
+	if c.NArg() > 1 || (directory != "" && c.NArg() != 0) {
+		return fmt.Errorf("expected one directory; see 'flowlyt scan --help'")
+	}
+	if c.NArg() == 1 {
+		directory = c.Args().First()
+		if directory == "" {
+			return errors.ErrNoInputSpecified()
+		}
+	}
+	if c.IsSet("repo") || c.IsSet("url") || c.IsSet("workflow") {
+		if directory != "" {
+			return fmt.Errorf("a directory cannot be combined with --repo, --url or --workflow")
+		}
+	} else {
+		if directory == "" {
+			directory = "."
+		}
+		if err := c.Set("repo", directory); err != nil {
+			return err
+		}
+	}
 	return scan(c, c.String("output"), c.String("output-file"))
 }
 
@@ -897,10 +944,10 @@ func findWorkflowFiles(workflowFile, repoLocalPath, platform string) ([]parser.W
 	} else {
 		switch platform {
 		case constants.PlatformGitHub:
-			statusf("Scanning GitHub Actions workflows in %s...\n", repoLocalPath)
+			statusf("Scanning GitHub Actions workflows in %s\n", repoLocalPath)
 			workflowFiles, err = parser.FindWorkflows(repoLocalPath)
 		case constants.PlatformGitLab:
-			statusf("Scanning GitLab CI/CD pipelines in %s...\n", repoLocalPath)
+			statusf("Scanning GitLab CI/CD pipelines in %s\n", repoLocalPath)
 			workflowFiles, err = gitlab.FindGitLabWorkflows(repoLocalPath)
 		default:
 			return nil, errors.ErrUnsupportedPlatform(platform, constants.SupportedPlatforms)
@@ -954,51 +1001,46 @@ func prepareSecurityRules(c *cli.Context, cfg *config.Config, platform string) (
 	return filteredRules, nil
 }
 
-// discoverScanInputs locates the workflow files and AI agent configuration for
-// a scan.
-//
-// Agent configuration is discovered from the repository root, independently
-// of the CI platform. A repository that only carries agent configuration is
-// still worth scanning, so a workflow-discovery failure is tolerated when
-// agent files were found; any other failure is returned.
-func discoverScanInputs(workflowFile, repoLocalPath, platform string) ([]parser.WorkflowFile, []agentconfig.File, error) {
-	var agentFiles []agentconfig.File
+// Overlap the repository walk with workflow analysis. The caller must join
+// discovery before removing a temporary checkout, including on early errors.
+func discoverScanInputs(workflowFile, repoLocalPath, platform string) ([]parser.WorkflowFile, func() []agentconfig.File, error) {
+	var discovery sync.WaitGroup
+	var files []agentconfig.File
+	var discoveryErr error
 	if workflowFile == "" && repoLocalPath != "" {
-		files, err := agentconfig.Discover(repoLocalPath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "⚠️  Skipping AI agent configuration analysis: %v\n", err)
-		} else {
-			agentFiles = files
-		}
+		discovery.Go(func() { files, discoveryErr = agentconfig.Discover(repoLocalPath) })
 	}
+	agents := sync.OnceValue(func() []agentconfig.File {
+		discovery.Wait()
+		if discoveryErr != nil {
+			fmt.Fprintf(os.Stderr, "⚠️  Skipping AI agent configuration analysis: %v\n", discoveryErr)
+		}
+		return files
+	})
 
-	workflowFiles, err := findWorkflowFiles(workflowFile, repoLocalPath, platform)
+	workflows, err := findWorkflowFiles(workflowFile, repoLocalPath, platform)
 	if err != nil {
-		if workflowFile != "" || len(agentFiles) == 0 {
+		if len(agents()) == 0 || (platform == constants.PlatformGitHub && !stderrors.Is(err, parser.ErrNoWorkflows)) {
 			return nil, nil, err
 		}
+		// An agent-only repository is still a valid scan target.
 		fmt.Fprintf(os.Stderr, "⚠️  %v\n", err)
-		return nil, agentFiles, nil
 	}
+	return workflows, agents, nil
+}
 
-	return workflowFiles, agentFiles, nil
+func interactiveScan(c *cli.Context, cfg *config.Config) bool {
+	return cfg.Output.Format == constants.OutputFormatCLI && cfg.Output.File == "" &&
+		c.String("save-baseline") == "" && terminal.IsTerminalWriter(c.App.Writer)
 }
 
 // runAnalysis executes all analysis steps on the workflow files using concurrent processing
-func runAnalysis(c *cli.Context, workflowFiles []parser.WorkflowFile, standardRules []rules.Rule, policyEngine *policies.PolicyEngine, cfg *config.Config, repoURL string) ([]rules.Finding, error) { // Create concurrent processor configuration
-	// Progress lines are written to stdout, which would corrupt a JSONL
-	// stream, so they are disabled for that format.
-	showProgress := !c.Bool("no-progress")
-	if c.String("output") == constants.OutputFormatJSONL ||
-		(c.String("output") == constants.DefaultOutputFormat && cfg.Output.Format == constants.OutputFormatJSONL) {
-		showProgress = false
-	}
-
+func runAnalysis(c *cli.Context, workflowFiles []parser.WorkflowFile, standardRules []rules.Rule, policyEngine *policies.PolicyEngine, cfg *config.Config, repoURL string) ([]rules.Finding, error) {
 	processorConfig := &concurrent.ProcessorConfig{
 		MaxWorkers:      c.Int("max-workers"),
 		WorkflowTimeout: time.Duration(c.Int("workflow-timeout")) * time.Second,
 		TotalTimeout:    time.Duration(c.Int("total-timeout")) * time.Second,
-		ShowProgress:    showProgress,
+		ShowProgress:    !c.Bool("no-progress") && interactiveScan(c, cfg),
 		BufferSize:      100,
 	}
 
@@ -1561,8 +1603,8 @@ func scan(c *cli.Context, outputFormat, outputFile string) error {
 	repoURL := c.String("url")
 	workflowFile := c.String("workflow")
 
-	if repoPath == "" && repoURL == "" && workflowFile == "" {
-		return errors.ErrNoInputSpecified()
+	if interactiveScan(c, cfg) {
+		setup.PrintBanner(terminal.New(c.App.Writer, c.App.ErrWriter), version, currentCommit())
 	}
 
 	// Get platform from CLI
@@ -1577,11 +1619,11 @@ func scan(c *cli.Context, outputFormat, outputFile string) error {
 		defer cleanup()
 	}
 
-	// Find workflow and agent-config files based on platform
-	workflowFiles, agentFiles, err := discoverScanInputs(workflowFile, repoLocalPath, platform)
+	workflowFiles, agents, err := discoverScanInputs(workflowFile, repoLocalPath, platform)
 	if err != nil {
 		return err
 	}
+	defer agents()
 
 	// Line mappers are memoised per workflow content and shared across rules.
 	// Releasing them when the scan ends keeps the cache's lifetime tied to the
@@ -1662,6 +1704,7 @@ func scan(c *cli.Context, outputFormat, outputFile string) error {
 
 	// AI agent and MCP configuration is another separate input type, audited
 	// through the same rule engine as workflows but with its own rule subset.
+	agentFiles := agents()
 	if len(agentFiles) > 0 {
 		agentFindings, agentErr := runAgentConfigAnalysis(agentFiles, standardRules, cfg)
 		if agentErr != nil {

@@ -1,6 +1,6 @@
 name: 'Flowlyt Security Analyzer'
-description: 'Enterprise-grade security scanner for GitHub Actions workflows with policy enforcement'
-author: 'Flowlyt Team'
+description: 'Scan GitHub Actions workflows and agent configurations for security risks'
+author: 'Hare Krishna Rai'
 license: 'Apache-2.0'
 
 branding:
@@ -45,7 +45,7 @@ inputs:
     required: false
     default: '0'
   enable-policy-enforcement:
-    description: 'Enable enterprise policy enforcement'
+    description: 'Legacy input; the scanner does not enforce enterprise policies'
     required: false
     default: 'false'
   enable-vuln-intel:
@@ -57,11 +57,11 @@ inputs:
     required: false
     default: 'false'
   policy-config:
-    description: 'Path to enterprise policy configuration file'
+    description: 'Legacy input; the scanner does not load this policy file'
     required: false
     default: ''
   compliance-frameworks:
-    description: 'Comma-separated list of compliance frameworks to evaluate'
+    description: 'Legacy input; the scanner does not evaluate compliance frameworks'
     required: false
     default: ''
   comment-on-pr:
@@ -135,6 +135,7 @@ runs:
   using: 'composite'
   steps:
     - name: Setup Flowlyt Scanner
+      id: setup
       shell: bash
       # Inputs are bound to env vars here so they are never interpolated directly
       # into the shell script, preventing script injection via malicious input values.
@@ -201,14 +202,14 @@ runs:
 
         chmod +x "$BINARY_NAME"
         "$install_dir/$BINARY_NAME" --version
-        echo "FLOWLYT_BINARY=$install_dir/$BINARY_NAME" >> "$GITHUB_ENV"
-        echo "FLOWLYT_INSTALLED=true" >> "$GITHUB_ENV"
+        echo "binary=$install_dir/$BINARY_NAME" >> "$GITHUB_OUTPUT"
 
     - name: Run Flowlyt Scan
       shell: bash
       id: scan
       env:
         GITHUB_TOKEN: ${{ inputs.token || github.token }}
+        FLOWLYT_BINARY: ${{ steps.setup.outputs.binary }}
         FLOWLYT_CONFIG: ${{ inputs.config-file }}
         FLOWLYT_OUTPUT_FORMAT: ${{ inputs.output-format }}
         FLOWLYT_OUTPUT_FILE: ${{ inputs.output-file }}
@@ -227,7 +228,7 @@ runs:
         set -o pipefail
 
         # Verify Flowlyt is installed
-        if [ "$FLOWLYT_INSTALLED" != "true" ] || [ ! -x "$FLOWLYT_BINARY" ]; then
+        if [ ! -x "$FLOWLYT_BINARY" ]; then
           echo "❌ Flowlyt binary not found or not executable"
           exit 1
         fi
@@ -272,16 +273,23 @@ runs:
           SCAN_ARGS+=("--verbose")
         fi
 
-        echo "Executing: $FLOWLYT_BINARY ${SCAN_ARGS[*]}"
-
-        # Run scan and capture output
-        if "$FLOWLYT_BINARY" "${SCAN_ARGS[@]}" 2>&1 | tee scan_output.log; then
-          SCAN_EXIT_CODE=0
-        else
-          SCAN_EXIT_CODE=$?
+        for value in "$FLOWLYT_OUTPUT_FILE" "$FLOWLYT_CONFIG" "$FLOWLYT_REPOSITORY"; do
+          if [[ "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
+            echo "::error::Paths and repository names must be single-line values"
+            exit 1
+          fi
+        done
+        if [ -n "$FLOWLYT_FAIL_ON_SEVERITY" ]; then
+          SCAN_ARGS+=("--fail-on" "$FLOWLYT_FAIL_ON_SEVERITY")
         fi
 
-        echo "exit-code=$SCAN_EXIT_CODE" >> $GITHUB_OUTPUT
+        SCAN_EXIT_CODE=0
+        "$FLOWLYT_BINARY" "${SCAN_ARGS[@]}" || SCAN_EXIT_CODE=$?
+        echo "exit-code=$SCAN_EXIT_CODE" >> "$GITHUB_OUTPUT"
+        if (( SCAN_EXIT_CODE != 0 && SCAN_EXIT_CODE != 2 )) || [ ! -s "$FLOWLYT_OUTPUT_FILE" ]; then
+          echo "::error::Flowlyt did not complete a scan"
+          exit 1
+        fi
 
         # Parse scan output for metrics
         if [ -f "$FLOWLYT_OUTPUT_FILE" ]; then
@@ -326,11 +334,9 @@ runs:
             LOW_COUNT=$(md_count 'Low')
           else
             # CLI summary line, e.g. "2 finding(s)   1 critical · 1 high".
-            # Strip ANSI colour codes before matching.
-            SUMMARY=$(sed -E $'s/\033\\[[0-9;]*m//g' scan_output.log 2>/dev/null \
-              | grep -E '[0-9]+ finding\(s\)' | tail -1)
+            SUMMARY=$(grep -E '^[0-9]+ finding\(s\)' "$FLOWLYT_OUTPUT_FILE" | tail -1 || true)
             cli_count() {
-              echo "$SUMMARY" | grep -oE "[0-9]+ $1" | grep -oE '^[0-9]+' | head -1
+              echo "$SUMMARY" | grep -oE "[0-9]+ $1" | grep -oE '^[0-9]+' | head -1 || true
             }
             TOTAL_FINDINGS=$(cli_count 'finding\(s\)')
             CRITICAL_COUNT=$(cli_count 'critical')
@@ -368,8 +374,9 @@ runs:
           echo "sarif-file=" >> $GITHUB_OUTPUT
         fi
 
-        # Generate summary
-        cat > summary.md << EOF
+        # Keep temporary files outside the untrusted checkout.
+        summary="${FLOWLYT_BINARY%/*}/summary.md"
+        cat > "$summary" << EOF
         ## 🛡️ Flowlyt Security Scan Results
 
         **Repository:** \`$FLOWLYT_REPOSITORY\`
@@ -402,7 +409,7 @@ runs:
           echo "blocking-violations=$BLOCKING_VIOLATIONS" >> $GITHUB_OUTPUT
           echo "compliance-status=$COMPLIANCE_STATUS" >> $GITHUB_OUTPUT
 
-          cat >> summary.md << EOF
+          cat >> "$summary" << EOF
 
         ### 🏛️ Policy Enforcement
         | Metric | Value |
@@ -413,42 +420,20 @@ runs:
         EOF
         fi
 
-        echo "summary<<EOF" >> $GITHUB_OUTPUT
-        cat summary.md >> $GITHUB_OUTPUT
-        echo "EOF" >> $GITHUB_OUTPUT
+        {
+          echo "summary<<EOF"
+          cat "$summary"
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
 
         # Determine if we should fail
         SHOULD_FAIL=false
         FAIL_REASON=""
 
-        # Check fail-on-severity threshold
-        if [ -n "$FLOWLYT_FAIL_ON_SEVERITY" ]; then
-          case "$FLOWLYT_FAIL_ON_SEVERITY" in
-            "CRITICAL")
-              if [ "$CRITICAL_COUNT" -gt 0 ]; then
-                SHOULD_FAIL=true
-                FAIL_REASON="Found $CRITICAL_COUNT critical severity findings"
-              fi
-              ;;
-            "HIGH")
-              if [ "$CRITICAL_COUNT" -gt 0 ] || [ "$HIGH_COUNT" -gt 0 ]; then
-                SHOULD_FAIL=true
-                FAIL_REASON="Found $((CRITICAL_COUNT + HIGH_COUNT)) high or critical severity findings"
-              fi
-              ;;
-            "MEDIUM")
-              if [ "$CRITICAL_COUNT" -gt 0 ] || [ "$HIGH_COUNT" -gt 0 ] || [ "$MEDIUM_COUNT" -gt 0 ]; then
-                SHOULD_FAIL=true
-                FAIL_REASON="Found $((CRITICAL_COUNT + HIGH_COUNT + MEDIUM_COUNT)) medium or higher severity findings"
-              fi
-              ;;
-            "LOW")
-              if [ "$TOTAL_FINDINGS" -gt 0 ]; then
-                SHOULD_FAIL=true
-                FAIL_REASON="Found $TOTAL_FINDINGS security findings"
-              fi
-              ;;
-          esac
+        # Let the scanner apply the same severity ordering in every format.
+        if [ "$SCAN_EXIT_CODE" -eq 2 ]; then
+          SHOULD_FAIL=true
+          FAIL_REASON="Findings meet the $FLOWLYT_FAIL_ON_SEVERITY severity threshold"
         fi
 
         # Check maximum limits
@@ -492,11 +477,12 @@ runs:
     - name: Comment on PR
       if: inputs.comment-on-pr == 'true' && github.event_name == 'pull_request' && always()
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        FLOWLYT_SUMMARY: ${{ steps.scan.outputs.summary }}
       with:
-        github-token: ${{ inputs.token }}
+        github-token: ${{ inputs.token || github.token }}
         script: |
-          const fs = require('fs');
-          const summary = `${{ steps.scan.outputs.summary }}`;
+          const summary = process.env.FLOWLYT_SUMMARY;
 
           const comments = await github.rest.issues.listComments({
             owner: context.repo.owner,
@@ -531,21 +517,26 @@ runs:
       continue-on-error: true
 
     - name: Create Issue for Critical Violations
-      if: inputs.create-issue == 'true' && steps.scan.outputs.critical-count > 0
+      if: always() && inputs.create-issue == 'true' && steps.scan.outputs.critical-count > 0
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        CRITICAL_COUNT: ${{ steps.scan.outputs.critical-count }}
+        BLOCKING_COUNT: ${{ steps.scan.outputs.blocking-violations }}
+        ISSUE_LABELS: ${{ inputs.issue-labels }}
+        FLOWLYT_CONFIG: ${{ inputs.config-file }}
       with:
-        github-token: ${{ inputs.token }}
+        github-token: ${{ inputs.token || github.token }}
         script: |
-          const critical = '${{ steps.scan.outputs.critical-count }}';
-          const blocking = '${{ steps.scan.outputs.blocking-violations }}';
-          const labels = '${{ inputs.issue-labels }}'.split(',').map(l => l.trim()).filter(l => l);
+          const critical = process.env.CRITICAL_COUNT;
+          const blocking = process.env.BLOCKING_COUNT;
+          const labels = process.env.ISSUE_LABELS.split(',').map(l => l.trim()).filter(Boolean);
 
           const title = `🚨 Critical Security Issues Found - ${critical} Critical Findings`;
           const body = `## 🛡️ Critical Security Violations Detected
 
-          **Repository:** \`${{ github.repository }}\`
-          **Branch:** \`${{ github.ref_name }}\`
-          **Commit:** \`${{ github.sha }}\`
+          **Repository:** \`${process.env.GITHUB_REPOSITORY}\`
+          **Branch:** \`${process.env.GITHUB_REF_NAME}\`
+          **Commit:** \`${context.sha}\`
           **Scan Time:** ${new Date().toISOString()}
 
           ### Summary
@@ -555,13 +546,13 @@ runs:
           ### Action Required
           These critical security issues must be resolved immediately:
 
-          1. Review the [workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) for detailed findings
+          1. Review the [workflow run](${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${context.runId}) for detailed findings
           2. Address each critical vulnerability according to the remediation guidance
           3. Re-run the security scan to verify fixes
 
           ### Files Scanned
           - Workflow files in \`.github/workflows/\`
-          - Configuration: \`${{ inputs.config-file }}\`
+          - Configuration: \`${process.env.FLOWLYT_CONFIG}\`
 
           ---
           *This issue was automatically created by [Flowlyt Security Analyzer](https://github.com/harekrishnarai/flowlyt)*`;
