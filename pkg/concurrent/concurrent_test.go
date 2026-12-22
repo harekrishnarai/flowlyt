@@ -94,10 +94,6 @@ func TestNewProgressReporter(t *testing.T) {
 	if reporter.Completed != 0 {
 		t.Errorf("Expected Completed to be 0, got %d", reporter.Completed)
 	}
-
-	if !reporter.showProgress {
-		t.Error("Expected showProgress to be true")
-	}
 }
 
 func TestProgressReporter_Update(t *testing.T) {

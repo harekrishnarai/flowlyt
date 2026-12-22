@@ -108,8 +108,13 @@ Try: “Use Flowlyt to review this checkout. Show the affected files and lines, 
 ### Scan a local repository
 
 ```bash
+flowlyt scan                       # Current directory
+flowlyt scan . --fail-on HIGH      # Exit 2 for high or critical findings
 flowlyt scan --repo ./my-repo
+flowlyt scan --help                # All scan flags
 ```
+
+In a terminal, help, `flowlyt -v` and interactive scans show the version and short Git commit. Use `flowlyt info` for the executable's SHA-256. Redirected `flowlyt --version` stays on one line. Structured reports and MCP never include a banner.
 
 ### Scan a single workflow file
 

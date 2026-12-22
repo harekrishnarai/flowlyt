@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/harekrishnarai/flowlyt/v2/pkg/github"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/linenum"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 )
@@ -28,7 +27,7 @@ import (
 // CheckArchivedActionSource is the public entry point for the
 // ARCHIVED_ACTION_SOURCE rule.
 func CheckArchivedActionSource(workflow parser.WorkflowFile) []Finding {
-	return checkArchivedActionSource(workflow)
+	return newActionMetadata().checkArchivedActionSource(workflow)
 }
 
 // actionReference identifies the repository backing a `uses:` clause.
@@ -114,7 +113,7 @@ func parseActionReference(uses, jobName, stepName string) (actionReference, bool
 // Resolution requires GitHub API access. References that cannot be resolved
 // (private repositories, rate limiting, deleted repositories) are skipped
 // rather than reported, so the rule never asserts a claim it cannot verify.
-func checkArchivedActionSource(workflow parser.WorkflowFile) []Finding {
+func (m *actionMetadata) checkArchivedActionSource(workflow parser.WorkflowFile) []Finding {
 	var findings []Finding
 
 	refs := collectExternalActionReferences(workflow)
@@ -122,32 +121,20 @@ func checkArchivedActionSource(workflow parser.WorkflowFile) []Finding {
 		return findings
 	}
 
-	ghClient := github.NewClient()
-	lineMapper := linenum.NewLineMapper(workflow.Content)
-
-	// Repository status is network-bound and the same action commonly recurs
-	// across jobs, so results are memoised for the duration of this workflow.
-	archivedStatus := make(map[string]bool)
-	unresolvable := make(map[string]bool)
-	seen := make(map[string]bool)
-
+	status := make(map[string]*actionResult[bool])
 	for _, ref := range refs {
-		if unresolvable[ref.fullName] {
-			continue
+		if status[ref.fullName] == nil {
+			status[ref.fullName] = m.archived.start(m, ref.fullName, func() (bool, error) {
+				return m.client.IsRepositoryArchived(ref.owner, ref.repo)
+			})
 		}
+	}
 
-		archived, cached := archivedStatus[ref.fullName]
-		if !cached {
-			result, err := ghClient.IsRepositoryArchived(ref.owner, ref.repo)
-			if err != nil {
-				unresolvable[ref.fullName] = true
-				continue
-			}
-			archived = result
-			archivedStatus[ref.fullName] = archived
-		}
-
-		if !archived {
+	lineMapper := linenum.NewLineMapper(workflow.Content)
+	seen := make(map[string]bool)
+	for _, ref := range refs {
+		archived, err := status[ref.fullName].get()
+		if err != nil || !archived {
 			continue
 		}
 

@@ -35,8 +35,7 @@ var wordmark = []string{
 	`|_|   |____| \___/     \_/\_/   |____|   |_|     |_|`,
 }
 
-// PrintBanner writes the branded setup/upgrade banner. It must only be called
-// from the setup and upgrade commands: scan and mcp output is machine-readable.
+// PrintBanner is for human-facing commands only, never reports or MCP streams.
 //
 // The terminal package already suppresses color for non-TTY writers and when
 // NO_COLOR is set, so the banner stays plain text in logs and tests.

@@ -217,6 +217,21 @@ func TestDiscoverSkipsDependenciesAndFindsNestedManifests(t *testing.T) {
 	}
 }
 
+func TestDiscoverDoesNotReadOutsideCheckout(t *testing.T) {
+	root := t.TempDir()
+	external := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(external, []byte("external instructions"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(external, filepath.Join(root, "AGENTS.md")); err != nil {
+		t.Skip(err)
+	}
+	files, err := Discover(root)
+	if err != nil || len(files) != 0 {
+		t.Fatalf("external instructions followed: %v, %v", files, err)
+	}
+}
+
 func TestDiscoverEmptyRepository(t *testing.T) {
 	files, err := Discover(t.TempDir())
 	if err != nil {

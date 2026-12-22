@@ -21,14 +21,13 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/harekrishnarai/flowlyt/v2/pkg/github"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 )
 
 // CheckRefVersionMismatch is the public entry point for the
 // REF_VERSION_MISMATCH rule.
 func CheckRefVersionMismatch(workflow parser.WorkflowFile) []Finding {
-	return checkRefVersionMismatch(workflow)
+	return newActionMetadata().checkRefVersionMismatch(workflow)
 }
 
 // pinnedUsesWithCommentPattern matches a SHA-pinned action reference carrying a
@@ -126,7 +125,7 @@ func candidateTagNames(claimedTag string) []string {
 // cannot be resolved (private repositories, deleted tags, rate limiting) is
 // skipped rather than reported, so the rule never produces findings it cannot
 // substantiate.
-func checkRefVersionMismatch(workflow parser.WorkflowFile) []Finding {
+func (m *actionMetadata) checkRefVersionMismatch(workflow parser.WorkflowFile) []Finding {
 	var findings []Finding
 
 	claims := extractRefVersionClaims(workflow.Content)
@@ -134,44 +133,34 @@ func checkRefVersionMismatch(workflow parser.WorkflowFile) []Finding {
 		return findings
 	}
 
-	ghClient := github.NewClient()
-
-	// Tag resolution is network-bound and the same action/version pair recurs
-	// across jobs and matrix entries, so results are memoised per workflow.
-	resolved := make(map[string]string)
-	unresolvable := make(map[string]bool)
-	seen := make(map[string]bool)
-
+	resolved := make(map[string]*actionResult[string])
 	for _, claim := range claims {
+		key := claim.action + "@" + claim.claimedTag
+		if resolved[key] != nil {
+			continue
+		}
 		owner, repo, ok := splitActionOwnerRepo(claim.action)
 		if !ok {
 			continue
 		}
+		tags := candidateTagNames(claim.claimedTag)
+		resolved[key] = m.tags.start(m, owner+"/"+repo+"@"+tags[0], func() (string, error) {
+			sha, err := m.client.ResolveRefSHA(owner, repo, tags[0])
+			if err != nil {
+				sha, err = m.client.ResolveRefSHA(owner, repo, tags[1])
+			}
+			return strings.ToLower(sha), err
+		})
+	}
 
+	seen := make(map[string]bool)
+	for _, claim := range claims {
 		cacheKey := claim.action + "@" + claim.claimedTag
-		if unresolvable[cacheKey] {
+		if resolved[cacheKey] == nil {
 			continue
 		}
-
-		tagSHA, cached := resolved[cacheKey]
-		if !cached {
-			for _, tag := range candidateTagNames(claim.claimedTag) {
-				sha, err := ghClient.ResolveRefSHA(owner, repo, tag)
-				if err == nil && sha != "" {
-					tagSHA = strings.ToLower(sha)
-					break
-				}
-			}
-
-			if tagSHA == "" {
-				// Cannot substantiate a claim about a tag we cannot see.
-				unresolvable[cacheKey] = true
-				continue
-			}
-			resolved[cacheKey] = tagSHA
-		}
-
-		if tagSHA == claim.sha {
+		tagSHA, err := resolved[cacheKey].get()
+		if err != nil || tagSHA == claim.sha {
 			continue
 		}
 

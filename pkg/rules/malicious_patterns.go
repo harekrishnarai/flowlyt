@@ -22,6 +22,9 @@ import (
 	"regexp"
 	"strings"
 
+	"mvdan.cc/sh/v3/syntax"
+
+	"github.com/harekrishnarai/flowlyt/v2/pkg/analysis/jobgraph"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/linenum"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 )
@@ -136,14 +139,12 @@ var exfilPatterns = []anchoredPattern{
 		[]string{"secrets"}},
 	{regexp.MustCompile(`(?i)(curl|wget|nc)\s+.*\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}(:[0-9]{2,5})?\b`),
 		[]string{"curl", "wget", "nc"}},
-	{regexp.MustCompile(`(?i)(dig|nslookup|host)\s+.*(\$(?:{[A-Za-z0-9_]+}|\([A-Za-z0-9_]+\)|[A-Za-z0-9_]+)|secrets\.|env\.)`),
+	{regexp.MustCompile(`(?i)(?:^|[^\w.-])(dig|nslookup|host)\s+.*(\$(?:{[A-Za-z0-9_]+}|\([A-Za-z0-9_]+\)|[A-Za-z0-9_]+)|secrets\.|env\.)`),
 		[]string{"dig", "nslookup", "host"}},
 	{regexp.MustCompile(`(?i)(\$GITHUB_TOKEN|\$\{\{ *secrets\.GITHUB_TOKEN *\}\}|\$\{\{ *secrets\.[^\}]+ *\}\}).*\|\s*(curl|wget|nc|bash)`),
 		[]string{"github_token", "secrets."}},
 	{regexp.MustCompile(`(?i)(cat|type|head|tail)\s+.*\.(npmrc|env|config|secret|token|key|pem|p12|pfx).*\|\s*(curl|wget|nc)`),
 		[]string{"|"}},
-	{regexp.MustCompile(`(?i)(bash|sh|cmd|powershell).*\.(sh|ps1|bat|cmd).*(\$(?:{[A-Za-z0-9_]+}|\([A-Za-z0-9_]+\)|[A-Za-z0-9_]+)|secrets\.|env\.)`),
-		[]string{".sh", ".ps1", ".bat", ".cmd"}},
 	{regexp.MustCompile(`(?i)base64.*\|\s*curl`), []string{"base64"}},
 	{regexp.MustCompile(`(?i)(bash -i >& |nc -e |python -c ['"]import socket,subprocess,os)`),
 		[]string{"bash -i", "nc -e", "import socket"}},
@@ -174,7 +175,12 @@ func hasExfilHost(text string) bool {
 	return false
 }
 
-func hasExfiltration(text string) bool {
+var scriptArgs = regexp.MustCompile(`(?im)\b(?:bash|sh|cmd|powershell|pwsh)\b[^\n;|]*?\.(?:sh|ps1|bat|cmd)\b([^\n;|]*)`)
+var credentialArg = regexp.MustCompile(`(?i)token|secret|password|passwd|credential|api_key|private_key|access_key|^pat$`)
+
+// A script receiving a build path or version is not a data transfer. Keep
+// credential arguments, including aliases bound at step, job or workflow level.
+func hasExfiltration(text string, env ...map[string]string) bool {
 	if text == "" {
 		return false
 	}
@@ -183,6 +189,26 @@ func hasExfiltration(text string) bool {
 	unicodeFold := strings.ContainsAny(text, "ſK")
 	if (unicodeFold || exfilHost.mayMatch(lower)) && hasExfilHost(text) {
 		return true
+	}
+	if strings.Contains(text, "$") && strings.Contains(lower, ".") {
+		for _, call := range scriptArgs.FindAllStringSubmatch(text, -1) {
+			if len(namedSecrets(call[1])) != 0 || strings.Contains(call[1], "github.token") {
+				return true
+			}
+			for _, ref := range envUse.FindAllStringSubmatch(call[1], -1) {
+				if credentialArg.MatchString(ref[1]) {
+					return true
+				}
+				for _, scope := range env {
+					if value, ok := scope[ref[1]]; ok {
+						if len(namedSecrets(value)) != 0 || strings.Contains(value, "github.token") {
+							return true
+						}
+						break
+					}
+				}
+			}
+		}
 	}
 	for _, pattern := range exfilPatterns {
 		if (unicodeFold || pattern.mayMatch(lower)) && pattern.re.MatchString(text) {
@@ -200,9 +226,8 @@ func checkDataExfiltration(workflow parser.WorkflowFile) []Finding {
 				continue
 			}
 
-			if hasExfiltration(step.Run) {
-				// Find the line number by searching for the step in the content
-				lineNumber := findLineNumberWithMapper(workflow, step.Name, step.Run)
+			if hasExfiltration(step.Run, step.Env, job.Env, workflow.Workflow.Env) {
+				lineNumber := locateRunBlock(linenum.NewLineMapper(workflow.Content), step.Run)
 
 				findings = append(findings, Finding{
 					RuleID:      "MALICIOUS_DATA_EXFILTRATION",
@@ -439,70 +464,121 @@ func checkUnsecureCommandsEnabled(workflow parser.WorkflowFile) []Finding {
 	return findings
 }
 
-// unquotedVarRe matches bare $VAR references (not ${VAR} or ${{ expr }}).
-// Double-quote wrapping is checked separately for file-op commands via fileOpCmdRe.
-var unquotedVarRe = regexp.MustCompile(`\$([A-Za-z_][A-Za-z0-9_]*)(?:[^}A-Za-z0-9_]|$)`)
+var shellVariable = regexp.MustCompile(`\$\{?[A-Za-z_][A-Za-z0-9_]*`)
 
 // dangerousCmdRe matches commands where unquoted variables cause real harm.
 var dangerousCmdRe = regexp.MustCompile(
 	`^\s*(?:sudo\s+)?(rm|cp|mv|mkdir|chmod|chown|ln|find|rsync|tar|zip|unzip|eval|curl|wget)\b`)
 
-// fileOpCmdRe matches file-operation commands where double-quoting a $VAR provides
-// actual safety (prevents word splitting/glob expansion). Does NOT include exec or
-// network commands (eval, curl, wget, bash -c) where quoting is insufficient.
-// find is intentionally excluded: its -exec/-delete sub-commands mean a single
-// quoted path argument does not fully contain the risk.
-var fileOpCmdRe = regexp.MustCompile(
-	`^\s*(?:sudo\s+)?(rm|cp|mv|mkdir|chmod|chown|ln|rsync|tar|zip|unzip)\b`)
+// A quoted variable can still control the entire download destination.
+var dynamicURL = regexp.MustCompile(`^(?:sudo\s+)?(?:curl|wget)\s+(?:[^\n]*\s)?"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?"(?:\s|$)`)
+
+// Only direct word parts split. "$DIR/prefix-$VERSION" has one quoted part,
+// whereas "$DIR"/$VERSION still has an exposed expansion.
+func hasUnquotedVariable(line string) bool {
+	parsed, exposed := false, false
+	jobgraph.WalkShell(line, func(_ *syntax.Stmt, call *syntax.CallExpr, _ string) {
+		parsed = true
+		for _, word := range call.Args {
+			for _, part := range word.Parts {
+				if _, ok := part.(*syntax.ParamExp); ok {
+					exposed = true
+				}
+			}
+		}
+	})
+	return exposed || !parsed
+}
 
 // safeCmdRe matches commands where word splitting is harmless.
 var safeCmdRe = regexp.MustCompile(`^\s*(echo|printf|cat)\b`)
 
-// checkShellScriptIssues performs basic shellcheck-like analysis on run commands
+var rootRemoval = regexp.MustCompile(`\brm\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?:\s+-\S+)*\s+["']?/+(?:\*+|[$][^/\s]*)?["']?(?:[\s;|&]|$)`)
+
+// Check operands rather than treating every absolute path as the filesystem root.
+func removesRoot(run string) bool {
+	if !strings.Contains(run, "rm") || !strings.Contains(run, "/") {
+		return false
+	}
+	parsed, found := false, false
+	jobgraph.WalkShell(run, func(_ *syntax.Stmt, call *syntax.CallExpr, _ string) {
+		parsed = true
+		if found || len(call.Args) < 2 {
+			return
+		}
+		switch call.Args[0].Lit() {
+		case "sudo", "command", "env", "rm", "/bin/rm", "/usr/bin/rm":
+		case "bash", "sh", "zsh":
+			found = rootRemoval.MatchString(run[call.Pos().Offset():call.End().Offset()])
+			return
+		default:
+			return
+		}
+		rm, recursive, options := false, false, true
+		for _, arg := range call.Args {
+			word := strings.Trim(run[arg.Pos().Offset():arg.End().Offset()], `"'`)
+			if !rm {
+				rm = word == "rm" || strings.HasSuffix(word, "/rm")
+				continue
+			}
+			if options && strings.HasPrefix(word, "-") {
+				options = word != "--"
+				recursive = recursive || word == "--recursive" || (!strings.HasPrefix(word, "--") && strings.ContainsAny(word, "rR"))
+				continue
+			}
+			if rest, ok := strings.CutPrefix(word, "/"); ok && recursive {
+				rest = strings.TrimLeft(rest, "/")
+				if rest == "" || rest == "*" || rest == "**" || strings.HasPrefix(rest, "$") {
+					found = true
+					return
+				}
+			}
+		}
+	})
+	return found || (!parsed && rootRemoval.MatchString(run))
+}
+
+var shellIssues = []struct {
+	match       func(string) bool
+	description string
+	remediation string
+	severity    Severity
+}{
+	{
+		match:       removesRoot,
+		description: "Dangerous recursive removal targeting the root directory",
+		remediation: "Remove only a specific, validated directory and guard against empty path variables.",
+		severity:    Critical,
+	},
+	{
+		match:       jobgraph.HasShellEval,
+		description: "Use of eval can lead to code injection vulnerabilities",
+		remediation: "Avoid using eval; use safer alternatives for dynamic command execution",
+		severity:    High,
+	},
+	{
+		match:       regexp.MustCompile(`\|\s*(sh|bash|zsh)\s*$`).MatchString,
+		description: "Piping to shell can execute arbitrary commands",
+		remediation: "Avoid piping untrusted input to shell interpreters",
+		severity:    High,
+	},
+	{
+		match:       regexp.MustCompile(`wget\s+[^|]*\s*\|\s*sudo`).MatchString,
+		description: "Downloading and executing content with sudo privileges is dangerous",
+		remediation: "Download files first, verify their integrity, then execute with minimal privileges",
+		severity:    Critical,
+	},
+	{
+		match:       regexp.MustCompile(`curl\s+[^|]*\s*\|\s*sudo`).MatchString,
+		description: "Downloading and executing content with sudo privileges is dangerous",
+		remediation: "Download files first, verify their integrity, then execute with minimal privileges",
+		severity:    Critical,
+	},
+}
+
 func checkShellScriptIssues(workflow parser.WorkflowFile) []Finding {
 	var findings []Finding
-
 	lineMapper := linenum.NewLineMapper(workflow.Content)
-
-	// Common shell script security issues (shellcheck-like patterns)
-	shellIssues := []struct {
-		pattern     *regexp.Regexp
-		description string
-		remediation string
-		severity    Severity
-	}{
-		{
-			pattern:     regexp.MustCompile(`rm\s+-rf\s+/`), // Dangerous rm commands
-			description: "Dangerous rm -rf command targeting root directory",
-			remediation: "Avoid using rm -rf on absolute paths, especially root directory",
-			severity:    Critical,
-		},
-		{
-			pattern:     regexp.MustCompile(`eval\s+`), // Eval usage
-			description: "Use of eval can lead to code injection vulnerabilities",
-			remediation: "Avoid using eval; use safer alternatives for dynamic command execution",
-			severity:    High,
-		},
-		{
-			pattern:     regexp.MustCompile(`\|\s*(sh|bash|zsh)\s*$`), // Pipe to shell
-			description: "Piping to shell can execute arbitrary commands",
-			remediation: "Avoid piping untrusted input to shell interpreters",
-			severity:    High,
-		},
-		{
-			pattern:     regexp.MustCompile(`wget\s+[^|]*\s*\|\s*sudo`), // wget pipe to sudo
-			description: "Downloading and executing content with sudo privileges is dangerous",
-			remediation: "Download files first, verify their integrity, then execute with minimal privileges",
-			severity:    Critical,
-		},
-		{
-			pattern:     regexp.MustCompile(`curl\s+[^|]*\s*\|\s*sudo`), // curl pipe to sudo
-			description: "Downloading and executing content with sudo privileges is dangerous",
-			remediation: "Download files first, verify their integrity, then execute with minimal privileges",
-			severity:    Critical,
-		},
-	}
-
 	for jobName, job := range workflow.Workflow.Jobs {
 		for _, step := range job.Steps {
 			if step.Run == "" {
@@ -510,7 +586,7 @@ func checkShellScriptIssues(workflow parser.WorkflowFile) []Finding {
 			}
 
 			for _, issue := range shellIssues {
-				if issue.pattern.MatchString(step.Run) {
+				if issue.match(step.Run) {
 					// For multi-line run blocks the generic `run: |` fallback
 					// always resolves to the first such key in the file,
 					// misattributing findings to the wrong step.  Use the first
@@ -566,49 +642,41 @@ func checkShellScriptIssues(workflow parser.WorkflowFile) []Finding {
 				}
 				// Only flag if the line is in a dangerous command position.
 				isDangerous := dangerousCmdRe.MatchString(trimmed) ||
-					strings.Contains(trimmed, "eval ") ||
 					strings.Contains(trimmed, "bash -c") ||
 					strings.Contains(trimmed, "sh -c")
 				if !isDangerous {
 					continue
 				}
-				// Find unquoted $VAR references on this line using byte-position form
-				// so we can check whether each '$' is immediately preceded by '"'.
-				isFileOp := fileOpCmdRe.MatchString(trimmed)
-				idxPairs := unquotedVarRe.FindAllStringSubmatchIndex(trimmed, -1)
-				for _, pair := range idxPairs {
-					if len(pair) < 2 {
-						continue
-					}
-					start := pair[0] // byte offset of '$' in trimmed
-					// If this is a file-op command and '$' is immediately preceded by '"',
-					// the variable is properly quoted — word splitting cannot occur.
-					// Known limitation: variables preceded by literal text inside double
-					// quotes (e.g. "prefix$VAR") are not suppressed by this heuristic.
-					if isFileOp && start > 0 && trimmed[start-1] == '"' {
-						continue
-					}
-					// Emit finding — use the actual line for accurate attribution.
-					lineResult := lineMapper.FindLineNumber(linenum.FindPattern{Value: trimmed})
-					lineNumber := 0
-					if lineResult != nil {
-						lineNumber = lineResult.LineNumber
-					}
-					findings = append(findings, Finding{
-						RuleID:      "SHELL_SCRIPT_ISSUES",
-						RuleName:    "Shell Script Security Issues",
-						Description: "Unquoted variable usage may lead to word splitting and pathname expansion",
-						Severity:    Medium,
-						Category:    MaliciousPattern,
-						FilePath:    workflow.Path,
-						JobName:     jobName,
-						StepName:    step.Name,
-						Evidence:    trimmed,
-						LineNumber:  lineNumber,
-						Remediation: "Quote variables: \"$VAR\" instead of $VAR",
-					})
-					break // one finding per dangerous line is sufficient
+				if !shellVariable.MatchString(trimmed) {
+					continue
 				}
+				description := "Unquoted variable usage may lead to word splitting and pathname expansion"
+				remediation := `Quote variables: "$VAR" instead of $VAR`
+				if !hasUnquotedVariable(trimmed) {
+					if !dynamicURL.MatchString(trimmed) {
+						continue
+					}
+					description = "A variable controls a network command argument even though it is quoted"
+					remediation = "Validate the destination and restrict allowed protocols and hosts."
+				}
+				lineResult := lineMapper.FindLineNumber(linenum.FindPattern{Value: trimmed})
+				lineNumber := 0
+				if lineResult != nil {
+					lineNumber = lineResult.LineNumber
+				}
+				findings = append(findings, Finding{
+					RuleID:      "SHELL_SCRIPT_ISSUES",
+					RuleName:    "Shell Script Security Issues",
+					Description: description,
+					Severity:    Medium,
+					Category:    MaliciousPattern,
+					FilePath:    workflow.Path,
+					JobName:     jobName,
+					StepName:    step.Name,
+					Evidence:    trimmed,
+					LineNumber:  lineNumber,
+					Remediation: remediation,
+				})
 			}
 		}
 	}

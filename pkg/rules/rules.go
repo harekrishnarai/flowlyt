@@ -330,8 +330,10 @@ type RelatedLocation struct {
 	Message    string `json:"message,omitempty"`
 }
 
-// StandardRules returns the list of built-in security rules
+// StandardRules returns the built-in rules for one scan. Workflows scanned
+// together share GitHub action metadata; obtain fresh rules for the next scan.
 func StandardRules() []Rule {
+	metadata := newActionMetadata()
 	return append([]Rule{
 		{
 			ID:          "MALICIOUS_CURL_PIPE_BASH",
@@ -719,7 +721,7 @@ func StandardRules() []Rule {
 			Severity:    High,
 			Category:    SupplyChain,
 			Platform:    PlatformGitHub,
-			Check:       checkRefVersionMismatch,
+			Check:       metadata.checkRefVersionMismatch,
 		},
 		{
 			ID:          "UNPINNED_CONTAINER_IMAGE",
@@ -818,7 +820,7 @@ func StandardRules() []Rule {
 			Severity:    Medium,
 			Category:    SupplyChain,
 			Platform:    PlatformGitHub,
-			Check:       checkArchivedActionSource,
+			Check:       metadata.checkArchivedActionSource,
 		},
 		{
 			ID:          "ANONYMOUS_DEFINITION",
@@ -923,7 +925,7 @@ func StandardRules() []Rule {
 			Severity:    Medium,
 			Category:    SupplyChain,
 			Platform:    PlatformAll,
-			Check:       checkStaleActionRefs,
+			Check:       metadata.checkStaleActionRefs,
 		},
 		{
 			ID:          "SECRETS_INHERIT",

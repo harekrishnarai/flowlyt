@@ -60,6 +60,30 @@ func WalkShell(run string, visit func(*syntax.Stmt, *syntax.CallExpr, string)) {
 	})
 }
 
+var evalWord = regexp.MustCompile(`\beval\s+`)
+
+// HasShellEval distinguishes the shell builtin from a subcommand or argument.
+// Retain the lexical warning if the script cannot be parsed.
+func HasShellEval(script string) bool {
+	if !strings.Contains(script, "eval") || !evalWord.MatchString(script) {
+		return false
+	}
+	parsed, found := false, false
+	WalkShell(script, func(_ *syntax.Stmt, call *syntax.CallExpr, _ string) {
+		parsed = true
+		if len(call.Args) == 0 {
+			return
+		}
+		switch call.Args[0].Lit() {
+		case "eval":
+			found = true
+		case "command", "builtin", "sh", "bash", "zsh":
+			found = found || evalWord.MatchString(script[call.Pos().Offset():call.End().Offset()])
+		}
+	})
+	return found || !parsed
+}
+
 var outputName = regexp.MustCompile(`^[\w-]+$`)
 
 // OutputWords yields the static output name and the words contributing to

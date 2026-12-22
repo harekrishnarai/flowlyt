@@ -5,6 +5,11 @@ on:
     tags:
       - 'v*'
 
+# Do not interrupt signing or publishing an in-flight release.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 # Minimal permissions at workflow level
 permissions:
   contents: read
@@ -54,7 +59,7 @@ jobs:
         with:
           go-version: '1.26'
           check-latest: true
-          cache: true
+          cache: false
 
       - name: Verify dependencies
         run: |
@@ -136,6 +141,7 @@ jobs:
         with:
           name: release-assets-${{ github.run_attempt }}
           path: release-assets/
+          retention-days: 7
           if-no-files-found: error
 
   publish-image:

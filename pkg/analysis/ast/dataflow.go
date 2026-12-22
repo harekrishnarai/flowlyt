@@ -144,13 +144,22 @@ func (dfa *DataFlowAnalyzer) traceDataFlowsWithCallGraph(workflow *WorkflowAST, 
 	}
 	// Several variables can originate at one step. Visit the graph once
 	// per source node, not once per variable, and only inspect local sinks.
-	sinks := make(map[string][]*DataSink)
-	for _, sink := range dfa.sinks {
-		sinks[sink.NodeID] = append(sinks[sink.NodeID], sink)
+	// Normalize each name once, not once per reachable source/sink pair.
+	type sinkEntry struct {
+		*DataSink
+		name string
 	}
-	sources := make(map[string][]*DataSource)
+	type sourceEntry struct {
+		*DataSource
+		name string
+	}
+	sinks := make(map[string][]sinkEntry)
+	for _, sink := range dfa.sinks {
+		sinks[sink.NodeID] = append(sinks[sink.NodeID], sinkEntry{sink, strings.ToLower(sink.Name)})
+	}
+	sources := make(map[string][]sourceEntry)
 	for _, source := range dfa.sources {
-		sources[source.NodeID] = append(sources[source.NodeID], source)
+		sources[source.NodeID] = append(sources[source.NodeID], sourceEntry{source, strings.ToLower(source.Name)})
 	}
 	parent := make(map[string]string)
 	var queue []string
@@ -162,7 +171,7 @@ func (dfa *DataFlowAnalyzer) traceDataFlowsWithCallGraph(workflow *WorkflowAST, 
 			node := queue[i]
 			for _, sink := range sinks[node] {
 				for _, source := range group {
-					if !dfa.hasActualDataFlow(source, sink) {
+					if !dfa.hasActualDataFlow(source.DataSource, sink.DataSink, source.name, sink.name) {
 						continue
 					}
 					dfa.flows = append(dfa.flows, &DataFlow{
@@ -170,8 +179,8 @@ func (dfa *DataFlowAnalyzer) traceDataFlowsWithCallGraph(workflow *WorkflowAST, 
 						SinkID:     sink.ID,
 						Path:       dfa.reconstructPath(start, node, parent),
 						Tainted:    source.Tainted,
-						Severity:   dfa.calculateFlowSeverity(source, sink),
-						Risk:       dfa.calculateFlowRisk(source, sink),
+						Severity:   dfa.calculateFlowSeverity(source.DataSource, sink.DataSink),
+						Risk:       dfa.calculateFlowRisk(source.DataSource, sink.DataSink),
 						SourceName: source.Name,
 						SinkName:   sink.Name,
 						SinkType:   sink.Type,
@@ -198,30 +207,11 @@ func (dfa *DataFlowAnalyzer) reconstructPath(start, end string, parent map[strin
 	return path
 }
 
-func (dfa *DataFlowAnalyzer) hasActualDataFlow(source *DataSource, sink *DataSink) bool {
-	// 🎯 ACCURACY FIX: Filter out unrelated data flows
-
-	// 1. Check if source and sink are data-type compatible
-	if !dfa.areDataTypesCompatible(source, sink) {
-		return false
-	}
-
-	// 2. Check if the path involves actual data usage (not just reachability)
-	if !dfa.pathInvolvesSameData(source, sink) {
-		return false
-	}
-
-	// 3. Check if it's within the same logical workflow context
-	if !dfa.withinSameContext(source, sink) {
-		return false
-	}
-
-	// 4. Filter out obvious false positives
-	if dfa.isObviousFalsePositive(source, sink) {
-		return false
-	}
-
-	return true
+func (dfa *DataFlowAnalyzer) hasActualDataFlow(source *DataSource, sink *DataSink, sourceName, sinkName string) bool {
+	return dfa.areDataTypesCompatible(source, sink) &&
+		pathInvolvesSameData(sourceName, sinkName) &&
+		dfa.withinSameContext(source, sink) &&
+		!dfa.isObviousFalsePositive(source, sink)
 }
 
 // areDataTypesCompatible checks if source and sink can actually exchange data
@@ -252,26 +242,10 @@ func (dfa *DataFlowAnalyzer) areDataTypesCompatible(source *DataSource, sink *Da
 }
 
 // pathInvolvesSameData checks if the path actually involves the same data
-func (dfa *DataFlowAnalyzer) pathInvolvesSameData(source *DataSource, sink *DataSink) bool {
-	// If source and sink have similar names, likely related
-	if strings.Contains(strings.ToLower(sink.Name), strings.ToLower(source.Name)) ||
-		strings.Contains(strings.ToLower(source.Name), strings.ToLower(sink.Name)) {
-		return true
-	}
-
-	// If both involve secrets/tokens, likely related
-	sourceHasSecret := strings.Contains(strings.ToLower(source.Name), dataTypeSecret) ||
-		strings.Contains(strings.ToLower(source.Name), "token")
-	sinkHasSecret := strings.Contains(strings.ToLower(sink.Name), dataTypeSecret) ||
-		strings.Contains(strings.ToLower(sink.Name), "token")
-
-	if sourceHasSecret && sinkHasSecret {
-		return true
-	}
-
-	// Note: path length alone is not a reliable indicator — two unrelated env vars
-	// in the same step share a path of length 1, which would produce false positives.
-	return false
+func pathInvolvesSameData(source, sink string) bool {
+	return strings.Contains(sink, source) || strings.Contains(source, sink) ||
+		((strings.Contains(source, dataTypeSecret) || strings.Contains(source, "token")) &&
+			(strings.Contains(sink, dataTypeSecret) || strings.Contains(sink, "token")))
 }
 
 // withinSameContext checks if source and sink are in related contexts
