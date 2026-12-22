@@ -111,8 +111,22 @@ func splitLines(text string) []string {
 	return lines
 }
 
+// A line diff is quadratic in time and memory. Past this size the LCS table
+// would dominate, so show a replacement instead.
+const maxDiffLines = 100_000
+
 // diffOps computes a longest-common-subsequence line diff.
 func diffOps(a, b []string) []diffOp {
+	if len(a) > maxDiffLines || len(b) > maxDiffLines {
+		var ops []diffOp
+		for _, line := range a {
+			ops = append(ops, diffOp{'-', line})
+		}
+		for _, line := range b {
+			ops = append(ops, diffOp{'+', line})
+		}
+		return ops
+	}
 	lcs := make([][]int, len(a)+1)
 	for i := range lcs {
 		lcs[i] = make([]int, len(b)+1)

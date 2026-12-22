@@ -461,3 +461,14 @@ func TestSetupUpgradePrintsOneBanner(t *testing.T) {
 		t.Errorf("binary = %q (%v), want new-binary", data, err)
 	}
 }
+
+func TestDiffOpsBoundsLargeInputs(t *testing.T) {
+	a := make([]string, maxDiffLines+1)
+	ops := diffOps(a, []string{"changed"})
+	if len(ops) != len(a)+1 || ops[0].kind != '-' || ops[len(ops)-1].kind != '+' {
+		t.Fatalf("large diff = %d ops, want a replacement", len(ops))
+	}
+	if small := diffOps([]string{"a", "b"}, []string{"a", "c"}); len(small) != 3 {
+		t.Fatalf("small diff = %v", small)
+	}
+}
