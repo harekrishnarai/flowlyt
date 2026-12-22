@@ -125,25 +125,37 @@ func printDiff(t *terminal.Terminal, diff string) {
 	}
 }
 
+// mcpSectionKey names the JSON object that holds a client's MCP servers.
+func mcpSectionKey(c Client) (string, error) {
+	switch c {
+	case ClientOpenCode:
+		return "mcp", nil
+	case ClientClaudeCode, ClientClaudeDesktop:
+		return "mcpServers", nil
+	default:
+		return "", fmt.Errorf("unsupported client %q", c)
+	}
+}
+
 // mergeJSONServer adds Flowlyt to a client's JSON document using the schema
 // that client expects.
 func mergeJSONServer(c Client, root map[string]any, exe string) error {
+	key, err := mcpSectionKey(c)
+	if err != nil {
+		return err
+	}
+	section, err := objectAt(root, key)
+	if err != nil {
+		return err
+	}
 	switch c {
 	case ClientOpenCode:
-		section, err := objectAt(root, "mcp")
-		if err != nil {
-			return err
-		}
 		section[mcpServerName] = map[string]any{
 			"type":    "local",
 			"command": []any{exe, "mcp"},
 			"enabled": true,
 		}
 	case ClientClaudeCode, ClientClaudeDesktop:
-		section, err := objectAt(root, "mcpServers")
-		if err != nil {
-			return err
-		}
 		section[mcpServerName] = map[string]any{
 			"command": exe,
 			"args":    []any{"mcp"},

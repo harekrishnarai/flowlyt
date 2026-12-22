@@ -266,6 +266,25 @@ func TestMCPCommandHasNoBanner(t *testing.T) {
 	}
 }
 
+// --help is documentation, not a branded command; the banner stays off it.
+func TestHelpHasNoBanner(t *testing.T) {
+	var out bytes.Buffer
+	app := &cli.App{
+		Name:   "flowlyt",
+		Writer: &out,
+		Commands: []*cli.Command{
+			{Name: "scan", Usage: "scan"},
+			{Name: "mcp", Usage: "mcp"},
+		},
+	}
+	if err := app.Run([]string{"flowlyt", "--help"}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "From Hare Krishna Rai") || strings.Contains(out.String(), "FLOWLYT") {
+		t.Errorf("help printed the banner:\n%s", out.String())
+	}
+}
+
 // scan reports are machine-readable; the banner must stay off that path.
 func TestScanCommandHasNoBanner(t *testing.T) {
 	flags := flag.NewFlagSet("scan", flag.ContinueOnError)
