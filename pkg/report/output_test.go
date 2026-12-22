@@ -135,6 +135,9 @@ func TestMachineFormatsWriteOnlyTheirDocumentToStdout(t *testing.T) {
 				}
 			})
 			tc.validate(t, output)
+			if strings.Contains(output, `"organizationCoverage"`) {
+				t.Errorf("single-repository report includes organization coverage: %s", output)
+			}
 		})
 	}
 }

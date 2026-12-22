@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.3.1] - 2026-12-22
+
+### Fixed
+
+- Empty, whitespace-only and comment-only workflow input now fails instead of counting as a clean workflow.
+- MCP `scan_repo` includes Dependabot configuration checks for GitHub repositories, including repositories without Actions workflows.
+- GitLab CI accepts boolean `allow_failure` as well as `exit_codes` mappings. Use `--platform gitlab` for single files and stdin.
+- Organization scans distinguish incomplete coverage from a clean scan. Check the exit status even when a report was written.
+
+[Installation](https://docs.flowlyt.dev/getting-started/installation) · [MCP tools](https://docs.flowlyt.dev/agents/mcp) · [Organization scans](https://docs.flowlyt.dev/governance/organization-scans)
+
+---
+
 ## [2.3.0] - 2026-12-22
 
 [Installation](https://docs.flowlyt.dev/getting-started/installation) · [Agent setup](https://docs.flowlyt.dev/agents/skill) · [Automation](https://docs.flowlyt.dev/agents/automation)

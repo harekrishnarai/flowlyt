@@ -17,12 +17,44 @@ limitations under the License.
 package parser_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 )
+
+func TestWorkflowDocuments(t *testing.T) {
+	dir := t.TempDir()
+	workflows := filepath.Join(dir, ".github", "workflows")
+	if err := os.MkdirAll(workflows, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parser.FindWorkflows(dir); !errors.Is(err, parser.ErrNoWorkflows) {
+		t.Fatalf("empty directory: %v", err)
+	}
+	path := filepath.Join(workflows, "example.yml")
+	for _, content := range []string{"", "  \n", "# comment\n", "---\n# comment\n", "null"} {
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := parser.LoadWorkflowFromReader(strings.NewReader(content), ""); err == nil {
+			t.Errorf("reader accepted %q", content)
+		}
+		if _, err := parser.LoadSingleWorkflow(path); err == nil {
+			t.Errorf("file accepted %q", content)
+		}
+		if _, err := parser.FindWorkflows(dir); err == nil || errors.Is(err, parser.ErrNoWorkflows) {
+			t.Errorf("invalid document %q: %v", content, err)
+		}
+	}
+	files, err := parser.LoadWorkflowFromReader(strings.NewReader("# intro\nname: reusable"), "")
+	if err != nil || len(files) != 1 || files[0].Workflow.Name != "reusable" || files[0].Path != "stdin.yml" {
+		t.Fatalf("valid document: %+v, %v", files, err)
+	}
+}
 
 func TestFindWorkflows(t *testing.T) {
 	// Use the test repo path

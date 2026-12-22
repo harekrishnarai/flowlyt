@@ -33,17 +33,36 @@ import (
 	"github.com/harekrishnarai/flowlyt/v2/pkg/terminal"
 )
 
+// OrganizationCoverage describes the repositories selected after applying filters.
+type OrganizationCoverage struct {
+	TotalRepositories    int  `json:"totalRepositories"`
+	AnalyzedRepositories int  `json:"analyzedRepositories"`
+	SkippedRepositories  int  `json:"skippedRepositories"`
+	Complete             bool `json:"complete"`
+	SummaryOnly          bool `json:"summaryOnly,omitempty"`
+}
+
+func (c OrganizationCoverage) description() string {
+	status := "complete"
+	if !c.Complete {
+		status = "incomplete"
+	}
+	return fmt.Sprintf("Organization analysis %s: %d/%d repositories analyzed, %d skipped",
+		status, c.AnalyzedRepositories, c.TotalRepositories, c.SkippedRepositories)
+}
+
 // ScanResult represents the overall result of a security scan
 type ScanResult struct {
-	Repository      string          `json:"repository"`
-	ScanTime        time.Time       `json:"scanTime"`
-	Duration        time.Duration   `json:"duration"`
-	WorkflowsCount  int             `json:"workflowsCount"`
-	RulesCount      int             `json:"rulesCount"`
-	Findings        []rules.Finding `json:"findings"`
-	Summary         ResultSummary   `json:"summary"`
-	SuppressedCount int             `json:"suppressedCount"`
-	GeneratedByAST  int             `json:"astGeneratedCount"`
+	Repository           string                `json:"repository"`
+	ScanTime             time.Time             `json:"scanTime"`
+	Duration             time.Duration         `json:"duration"`
+	WorkflowsCount       int                   `json:"workflowsCount"`
+	RulesCount           int                   `json:"rulesCount"`
+	Findings             []rules.Finding       `json:"findings"`
+	Summary              ResultSummary         `json:"summary"`
+	SuppressedCount      int                   `json:"suppressedCount"`
+	GeneratedByAST       int                   `json:"astGeneratedCount"`
+	OrganizationCoverage *OrganizationCoverage `json:"organizationCoverage,omitempty"`
 }
 
 // FindingReport augments a finding with code context for report outputs.
@@ -54,18 +73,19 @@ type FindingReport struct {
 
 // ScanResultReport represents the JSON report with enriched findings.
 type ScanResultReport struct {
-	SchemaVersion   string          `json:"schema_version"`
-	Repository      string          `json:"repository"`
-	ScanTime        time.Time       `json:"scanTime"`
-	Duration        time.Duration   `json:"duration"`
-	DurationNs      int64           `json:"durationNs"`
-	DurationMs      int64           `json:"durationMs"`
-	WorkflowsCount  int             `json:"workflowsCount"`
-	RulesCount      int             `json:"rulesCount"`
-	Findings        []FindingReport `json:"findings"`
-	Summary         ResultSummary   `json:"summary"`
-	SuppressedCount int             `json:"suppressedCount"`
-	GeneratedByAST  int             `json:"astGeneratedCount"`
+	SchemaVersion        string                `json:"schema_version"`
+	Repository           string                `json:"repository"`
+	ScanTime             time.Time             `json:"scanTime"`
+	Duration             time.Duration         `json:"duration"`
+	DurationNs           int64                 `json:"durationNs"`
+	DurationMs           int64                 `json:"durationMs"`
+	WorkflowsCount       int                   `json:"workflowsCount"`
+	RulesCount           int                   `json:"rulesCount"`
+	Findings             []FindingReport       `json:"findings"`
+	Summary              ResultSummary         `json:"summary"`
+	SuppressedCount      int                   `json:"suppressedCount"`
+	GeneratedByAST       int                   `json:"astGeneratedCount"`
+	OrganizationCoverage *OrganizationCoverage `json:"organizationCoverage,omitempty"`
 }
 
 // ResultSummary provides a summary of the scan findings by severity.
@@ -171,6 +191,13 @@ func (g *Generator) renderCLIReport(w io.Writer) {
 		meta += fmt.Sprintf(" · %d suppressed (reachability)", g.Result.SuppressedCount)
 	}
 	dim.Fprintln(w, meta)
+	if coverage := g.Result.OrganizationCoverage; coverage != nil {
+		fmt.Fprintln(w, coverage.description())
+		if coverage.SummaryOnly || (!coverage.Complete && len(g.Result.Findings) == 0) {
+			g.printSummaryCLI(w)
+			return
+		}
+	}
 
 	if len(g.Result.Findings) == 0 {
 		fmt.Fprintln(w)
@@ -436,17 +463,18 @@ func severityColor(sev rules.Severity) *color.Color {
 func (g *Generator) generateJSONReport() error {
 	// Sanitize file paths to avoid temp/local prefixes
 	report := ScanResultReport{
-		SchemaVersion:   SchemaVersionFinding,
-		Repository:      g.Result.Repository,
-		ScanTime:        g.Result.ScanTime,
-		Duration:        g.Result.Duration,
-		DurationNs:      g.Result.Duration.Nanoseconds(),
-		DurationMs:      g.Result.Duration.Milliseconds(),
-		WorkflowsCount:  g.Result.WorkflowsCount,
-		RulesCount:      g.Result.RulesCount,
-		Summary:         g.Result.Summary,
-		SuppressedCount: g.Result.SuppressedCount,
-		GeneratedByAST:  g.Result.GeneratedByAST,
+		SchemaVersion:        SchemaVersionFinding,
+		Repository:           g.Result.Repository,
+		ScanTime:             g.Result.ScanTime,
+		Duration:             g.Result.Duration,
+		DurationNs:           g.Result.Duration.Nanoseconds(),
+		DurationMs:           g.Result.Duration.Milliseconds(),
+		WorkflowsCount:       g.Result.WorkflowsCount,
+		RulesCount:           g.Result.RulesCount,
+		Summary:              g.Result.Summary,
+		SuppressedCount:      g.Result.SuppressedCount,
+		GeneratedByAST:       g.Result.GeneratedByAST,
+		OrganizationCoverage: g.Result.OrganizationCoverage,
 	}
 
 	// Always emit an array so consumers never have to guard against null.
@@ -549,6 +577,10 @@ func (g *Generator) generateMarkdownReport() error {
 	markdownBuilder.WriteString(fmt.Sprintf("- **Duration:** %s\n", g.Result.Duration.Round(time.Millisecond)))
 	markdownBuilder.WriteString(fmt.Sprintf("- **Workflows Analyzed:** %d\n", g.Result.WorkflowsCount))
 	markdownBuilder.WriteString(fmt.Sprintf("- **Rules Applied:** %d\n", g.Result.RulesCount))
+	coverage := g.Result.OrganizationCoverage
+	if coverage != nil {
+		fmt.Fprintf(&markdownBuilder, "- **%s**\n", coverage.description())
+	}
 	if g.Result.SuppressedCount > 0 {
 		markdownBuilder.WriteString(fmt.Sprintf("- **AST Reachability Suppressed:** %d findings\n", g.Result.SuppressedCount))
 	}
@@ -628,7 +660,7 @@ func (g *Generator) generateMarkdownReport() error {
 				markdownBuilder.WriteString("\n")
 			}
 		}
-	} else {
+	} else if coverage == nil || (coverage.Complete && !coverage.SummaryOnly) {
 		markdownBuilder.WriteString("\n## ✅ No Security Issues Found\n\n")
 		markdownBuilder.WriteString("No security issues were found in the analyzed workflows.\n")
 	}

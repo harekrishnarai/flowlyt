@@ -78,7 +78,8 @@ func (g *Generator) createSARIFReport() (*sarif.Report, error) {
 	run.Tool.Driver.WithSemanticVersion(constants.AppVersion)
 
 	// Set invocation information
-	run.AddInvocation(true).
+	coverage := g.Result.OrganizationCoverage
+	run.AddInvocation(coverage == nil || coverage.Complete).
 		WithStartTimeUTC(g.Result.ScanTime).
 		WithEndTimeUTC(g.Result.ScanTime.Add(g.Result.Duration))
 
@@ -90,6 +91,9 @@ func (g *Generator) createSARIFReport() (*sarif.Report, error) {
 	run.Properties["workflowsCount"] = g.Result.WorkflowsCount
 	run.Properties["rulesCount"] = g.Result.RulesCount
 	run.Properties["summary"] = g.Result.Summary
+	if coverage != nil {
+		run.Properties["organizationCoverage"] = coverage
+	}
 
 	if g.Result.SuppressedCount > 0 {
 		run.Properties["flowlyt.suppressedReachability"] = g.Result.SuppressedCount

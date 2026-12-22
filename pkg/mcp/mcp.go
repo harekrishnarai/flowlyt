@@ -31,6 +31,7 @@ import (
 
 	"github.com/harekrishnarai/flowlyt/v2/pkg/agentconfig"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/constants"
+	"github.com/harekrishnarai/flowlyt/v2/pkg/dependabot"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/gitlab"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/report"
@@ -327,7 +328,7 @@ func toolDefinitions() []toolDefinition {
 		},
 		{
 			Name: "scan_repo",
-			Description: "Scan a local repository's CI/CD workflows for security issues. " +
+			Description: "Scan a local repository's CI/CD workflows, agent configuration and (on GitHub) Dependabot configuration for security issues. " +
 				"Use this when you have a checkout on disk and want the same analysis Flowlyt's CLI performs, " +
 				"including a severity summary.",
 			InputSchema: map[string]interface{}{
@@ -463,20 +464,8 @@ func scanWorkflowTool(args json.RawMessage) toolResult {
 	if err != nil {
 		return errorResult(err.Error())
 	}
-	findings, suppressed := suppress.Apply(findings, suppress.Sources{workflow.Path: workflow.Content}, suppress.Options{})
-	findings, err = filterBySeverity(findings, input.MinSeverity)
-	if err != nil {
-		return errorResult(err.Error())
-	}
-
-	summary := report.CalculateSummary(findings)
-	summary.Suppressed = suppressed
-	return textResult(scanOutput{
-		Platform: platform,
-		File:     filename,
-		Summary:  summary,
-		Findings: findings,
-	})
+	output := scanOutput{Platform: platform, File: filename, Findings: findings}
+	return output.result(suppress.Sources{workflow.Path: workflow.Content}, input.MinSeverity)
 }
 
 func scanRepoTool(args json.RawMessage) toolResult {
@@ -505,16 +494,21 @@ func scanRepoTool(args json.RawMessage) toolResult {
 	}
 
 	var workflows []parser.WorkflowFile
+	var configs []dependabot.ConfigFile
 	if platform == constants.PlatformGitLab {
 		workflows, err = gitlab.FindGitLabWorkflows(input.Path)
-	} else {
-		workflows, err = parser.FindWorkflows(input.Path)
-	}
-	if err != nil {
-		if len(agentFiles) == 0 {
+		if err != nil && len(agentFiles) == 0 {
 			return errorResult("failed to load workflows: " + err.Error())
 		}
-		workflows = nil
+	} else {
+		configs, err = dependabot.FindConfigs(input.Path)
+		if err != nil {
+			return errorResult("failed to load Dependabot configuration: " + err.Error())
+		}
+		workflows, err = parser.FindWorkflows(input.Path)
+		if err != nil && (!errors.Is(err, parser.ErrNoWorkflows) || len(agentFiles)+len(configs) == 0) {
+			return errorResult("failed to load workflows: " + err.Error())
+		}
 	}
 
 	findings, err := executeRules(workflows, platform)
@@ -527,29 +521,30 @@ func scanRepoTool(args json.RawMessage) toolResult {
 			return errorResult(agentRuleErr.Error())
 		}
 		findings = append(findings, agentFindings...)
-		findings = report.DeduplicateFindings(findings)
-		findings = report.SortFindingsBySeverity(findings)
 	}
-	findings, suppressed := suppress.Apply(findings, repoSources(workflows, agentFiles), suppress.Options{})
-	findings, err = filterBySeverity(findings, input.MinSeverity)
+	if len(configs) > 0 {
+		findings = append(findings, dependabot.CheckAll(configs, nil)...)
+	}
+	output := scanOutput{Platform: platform, Path: input.Path, Files: len(workflows), Findings: findings}
+	return output.result(repoSources(workflows, agentFiles, configs), input.MinSeverity)
+}
+
+func (output scanOutput) result(sources suppress.Sources, minSeverity string) toolResult {
+	findings := report.DeduplicateFindings(output.Findings)
+	findings, suppressed := suppress.Apply(findings, sources, suppress.Options{})
+	findings, err := filterBySeverity(findings, minSeverity)
 	if err != nil {
 		return errorResult(err.Error())
 	}
-
-	summary := report.CalculateSummary(findings)
-	summary.Suppressed = suppressed
-	return textResult(scanOutput{
-		Platform: platform,
-		Path:     input.Path,
-		Files:    len(workflows),
-		Summary:  summary,
-		Findings: findings,
-	})
+	output.Findings = report.SortFindingsBySeverity(findings)
+	output.Summary = report.CalculateSummary(output.Findings)
+	output.Summary.Suppressed = suppressed
+	return textResult(output)
 }
 
 // repoSources exposes loaded file content to inline suppression.
-func repoSources(workflows []parser.WorkflowFile, agentFiles []agentconfig.File) suppress.Sources {
-	sources := make(suppress.Sources, len(workflows)+len(agentFiles))
+func repoSources(workflows []parser.WorkflowFile, agentFiles []agentconfig.File, configs []dependabot.ConfigFile) suppress.Sources {
+	sources := make(suppress.Sources, len(workflows)+len(agentFiles)+len(configs))
 	for _, workflow := range workflows {
 		if workflow.Path != "" {
 			sources[workflow.Path] = workflow.Content
@@ -559,6 +554,9 @@ func repoSources(workflows []parser.WorkflowFile, agentFiles []agentconfig.File)
 		if file.Path != "" {
 			sources[file.Path] = file.Content
 		}
+	}
+	for _, file := range configs {
+		sources[file.Path] = file.Content
 	}
 	return sources
 }
@@ -586,9 +584,11 @@ func listRulesTool() toolResult {
 	return textResult(infos)
 }
 
-// executeRules runs the rule engine over the given workflows and returns
-// deduplicated findings ordered by severity.
+// executeRules runs the rule engine over the given workflows.
 func executeRules(workflows []parser.WorkflowFile, platform string) ([]rules.Finding, error) {
+	if len(workflows) == 0 {
+		return nil, nil
+	}
 	allRules := rules.StandardRules()
 	if platform == constants.PlatformGitLab {
 		allRules = append(allRules, gitlab.GitLabRules()...)
@@ -612,8 +612,7 @@ func executeRules(workflows []parser.WorkflowFile, platform string) ([]rules.Fin
 		findings = append(findings, taint.Dedupe(taint.AnalyzeAll(workflows), findings)...)
 	}
 
-	findings = report.DeduplicateFindings(findings)
-	return report.SortFindingsBySeverity(findings), nil
+	return findings, nil
 }
 
 // executeAgentConfigRules audits AI agent and MCP configuration through the

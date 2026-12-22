@@ -66,6 +66,29 @@ func TestGitLabDetectWorkflows(t *testing.T) {
 	}
 }
 
+func TestGitLabAllowFailure(t *testing.T) {
+	glp := NewGitLabPlatform()
+	path := filepath.Join(t.TempDir(), "pipeline.yml")
+	for _, value := range []string{"true", "false", "{exit_codes: [1, 2]}", `"false"`} {
+		if err := os.WriteFile(path, []byte("build:\n  script: make\n  allow_failure: "+value), 0600); err != nil {
+			t.Fatal(err)
+		}
+		wf, err := glp.ParseWorkflow(path)
+		if value == `"false"` {
+			if err == nil {
+				t.Error("accepted string allow_failure")
+			}
+			continue
+		}
+		if err != nil || len(wf.Jobs) != 1 || wf.Jobs[0].AllowFailure != (value == "true") {
+			t.Fatalf("%s: %+v, %v", value, wf, err)
+		}
+		if value[0] == '{' && wf.Jobs[0].Variables["allow_failure"] == nil {
+			t.Error("lost conditional exit codes")
+		}
+	}
+}
+
 func TestGitLabParseWorkflow(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, ".gitlab-ci.yml")

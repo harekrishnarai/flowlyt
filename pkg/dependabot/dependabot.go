@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -98,8 +99,14 @@ func FindConfigs(repoPath string) ([]ConfigFile, error) {
 		fullPath := filepath.Join(repoPath, candidate)
 
 		info, err := os.Stat(fullPath)
-		if err != nil || info.IsDir() {
+		if os.IsNotExist(err) {
 			continue
+		}
+		if err != nil {
+			return configs, fmt.Errorf("checking %s: %w", candidate, err)
+		}
+		if !info.Mode().IsRegular() {
+			return configs, fmt.Errorf("%s is not a regular file", candidate)
 		}
 
 		configFile, err := LoadConfig(fullPath)
@@ -128,6 +135,14 @@ func LoadConfig(path string) (ConfigFile, error) {
 	var cfg Config
 	if err := yaml.Unmarshal(content, &cfg); err != nil {
 		return ConfigFile{}, fmt.Errorf("invalid YAML in %s: %w", path, err)
+	}
+	if len(cfg.Updates) == 0 {
+		return ConfigFile{}, fmt.Errorf("%s: expected a non-empty updates list", path)
+	}
+	for i, update := range cfg.Updates {
+		if strings.TrimSpace(update.PackageEcosystem) == "" {
+			return ConfigFile{}, fmt.Errorf("%s: updates[%d] is missing package-ecosystem", path, i)
+		}
 	}
 
 	return ConfigFile{

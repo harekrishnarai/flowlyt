@@ -327,7 +327,7 @@ func main() {
 						Name:    "output-format",
 						Aliases: []string{"f"},
 						Value:   constants.DefaultOutputFormat,
-						Usage:   "Output format: cli, json, markdown",
+						Usage:   "Output format: cli, json, jsonl, markdown, sarif",
 					},
 					&cli.StringFlag{
 						Name:    "output-file",
@@ -661,13 +661,21 @@ func findWorkflowFiles(workflowFile, repoLocalPath, platform string) ([]parser.W
 		// stdin is a stream, not a path: keep the display name stable so
 		// findings point at something meaningful.
 		fmt.Fprintln(os.Stderr, "Reading workflow from stdin...")
-		workflowFiles, err = parser.LoadWorkflowFromReader(os.Stdin, "stdin.yml")
+		if platform == constants.PlatformGitLab {
+			workflowFiles, err = gitlab.LoadGitLabWorkflowFromReader(os.Stdin, "stdin.yml")
+		} else {
+			workflowFiles, err = parser.LoadWorkflowFromReader(os.Stdin, "stdin.yml")
+		}
 		if err != nil {
 			return nil, fmt.Errorf("failed to load workflow from stdin: %w", err)
 		}
 	} else if workflowFile != "" {
 		statusf("Scanning single workflow file %s...\n", workflowFile)
-		workflowFiles, err = parser.LoadSingleWorkflow(workflowFile)
+		if platform == constants.PlatformGitLab {
+			workflowFiles, err = gitlab.LoadSingleGitLabWorkflow(workflowFile)
+		} else {
+			workflowFiles, err = parser.LoadSingleWorkflow(workflowFile)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("failed to load workflow file: %w", err)
 		}
@@ -1593,9 +1601,8 @@ func analyzeOrganization(c *cli.Context, outputFormat, outputFile string) error 
 	}
 
 	// Analyze the organization
-	ctx := context.Background()
-	orgResult, err := analyzer.AnalyzeOrganization(ctx, orgName, repoFilter)
-	if err != nil {
+	orgResult, err := analyzer.AnalyzeOrganization(c.Context, orgName, repoFilter)
+	if orgResult == nil {
 		// Provide helpful error messages for common authentication issues
 		if strings.Contains(err.Error(), "404 Not Found") {
 			return fmt.Errorf(`failed to analyze organization '%s': organization not found or access denied
@@ -1647,8 +1654,16 @@ Original error: %s`, err.Error())
 		}
 	}
 
-	// Generate report
-	return generateOrganizationReport(orgResult, outputFormat, outputFile, c.Bool("summary-only"))
+	// Write partial findings before returning the coverage error to main (stderr, exit 1).
+	reportErr := generateOrganizationReport(orgResult, outputFormat, outputFile, c.Bool("summary-only"))
+	if err != nil {
+		if reportErr != nil {
+			// Don't let a closed output pipe turn incomplete coverage into exit 0.
+			return fmt.Errorf("%w; failed to write report: %v", err, reportErr)
+		}
+		return err
+	}
+	return reportErr
 }
 
 // generateOrganizationReport creates and outputs the organization analysis report
@@ -1658,11 +1673,11 @@ func generateOrganizationReport(result *organization.OrganizationResult, outputF
 	// a scan: --output-format selects the document and --output-file its
 	// destination.
 	if outputFormat != constants.OutputFormatCLI || outputFile != "" {
-		return report.NewGenerator(organizationScanResult(result), outputFormat, false, outputFile).Generate()
+		return report.NewGenerator(organizationScanResult(result, summaryOnly), outputFormat, false, outputFile).Generate()
 	}
 
 	fmt.Printf("\n🏢 Organization Analysis Report: %s\n", result.Organization)
-	fmt.Printf("📊 Scan completed in: %v\n", result.Duration)
+	fmt.Printf("📊 Scan duration: %v\n", result.Duration)
 	fmt.Printf("📦 Repositories analyzed: %d/%d\n", result.AnalyzedRepositories, result.TotalRepositories)
 
 	if result.SkippedRepositories > 0 {
@@ -1687,9 +1702,8 @@ func generateOrganizationReport(result *organization.OrganizationResult, outputF
 		}
 	}
 
-	// Show basic repository list even in summary mode
-	if len(result.RepositoryResults) > 0 {
-		fmt.Printf("\n📁 Analyzed Repositories:\n")
+	if !summaryOnly && len(result.RepositoryResults) > 0 {
+		fmt.Printf("\n📁 Repository Results:\n")
 		for _, repoResult := range result.RepositoryResults {
 			if repoResult.Error != nil {
 				fmt.Printf("  ❌ %s: %v\n", repoResult.Repository.FullName, repoResult.Error)
@@ -1702,15 +1716,10 @@ func generateOrganizationReport(result *organization.OrganizationResult, outputF
 				}
 			}
 		}
-	}
 
-	// Show detailed repository results if not summary-only
-	if !summaryOnly && len(result.RepositoryResults) > 0 {
 		fmt.Printf("\n📋 Detailed Findings:\n")
 		for _, repoResult := range result.RepositoryResults {
-			if repoResult.Error != nil {
-				continue // Already shown above
-			} else if len(repoResult.Findings) > 0 {
+			if len(repoResult.Findings) > 0 {
 				fmt.Printf("\n  🔍 %s:\n", repoResult.Repository.FullName)
 
 				// Show detailed findings for this repository
@@ -1738,13 +1747,17 @@ func generateOrganizationReport(result *organization.OrganizationResult, outputF
 		}
 	}
 
-	fmt.Printf("\n✨ Organization analysis complete!\n")
+	if result.Complete() {
+		fmt.Printf("\n✨ Organization analysis complete!\n")
+	} else {
+		fmt.Println("\nOrganization analysis incomplete.")
+	}
 	return nil
 }
 
 // organizationScanResult flattens organization results into the shared report
 // shape used by every output format.
-func organizationScanResult(result *organization.OrganizationResult) report.ScanResult {
+func organizationScanResult(result *organization.OrganizationResult, summaryOnly bool) report.ScanResult {
 	var findings []rules.Finding
 	workflows := 0
 	rulesCount := 0
@@ -1756,15 +1769,26 @@ func organizationScanResult(result *organization.OrganizationResult) report.Scan
 		}
 	}
 	findings = report.DeduplicateFindings(findings)
+	summary := report.CalculateSummary(findings)
+	if summaryOnly {
+		findings = nil
+	}
 
 	return report.ScanResult{
+		OrganizationCoverage: &report.OrganizationCoverage{
+			TotalRepositories:    result.TotalRepositories,
+			AnalyzedRepositories: result.AnalyzedRepositories,
+			SkippedRepositories:  result.SkippedRepositories,
+			Complete:             result.Complete(),
+			SummaryOnly:          summaryOnly,
+		},
 		Repository:     result.Organization,
 		ScanTime:       result.ScanTime,
 		Duration:       result.Duration,
 		WorkflowsCount: workflows,
 		RulesCount:     rulesCount,
 		Findings:       findings,
-		Summary:        report.CalculateSummary(findings),
+		Summary:        summary,
 	}
 }
 

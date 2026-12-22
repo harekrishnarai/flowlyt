@@ -25,6 +25,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/harekrishnarai/flowlyt/v2/pkg/gitlab"
 	"github.com/harekrishnarai/flowlyt/v2/pkg/platform"
 )
 
@@ -93,8 +94,16 @@ func (glp *GitLabPlatform) ParseWorkflow(path string) (*platform.Workflow, error
 		return nil, fmt.Errorf("failed to read GitLab CI file %s: %w", path, err)
 	}
 
-	var glWorkflow GitLabWorkflow
+	var glWorkflow *GitLabWorkflow
 	if err := yaml.Unmarshal(content, &glWorkflow); err != nil {
+		return nil, fmt.Errorf("failed to parse GitLab CI workflow: %w", err)
+	}
+
+	if glWorkflow == nil {
+		return nil, fmt.Errorf("empty GitLab CI workflow document: %s", path)
+	}
+	jobs, err := glp.convertJobs(*glWorkflow)
+	if err != nil {
 		return nil, fmt.Errorf("failed to parse GitLab CI workflow: %w", err)
 	}
 
@@ -104,8 +113,8 @@ func (glp *GitLabPlatform) ParseWorkflow(path string) (*platform.Workflow, error
 		Name:        glWorkflow.Workflow.Name,
 		FilePath:    path,
 		Content:     content,
-		Triggers:    glp.convertTriggers(glWorkflow),
-		Jobs:        glp.convertJobs(glWorkflow),
+		Triggers:    glp.convertTriggers(*glWorkflow),
+		Jobs:        jobs,
 		Environment: glWorkflow.Variables,
 		Variables: map[string]interface{}{
 			"stages":        glWorkflow.Stages,
@@ -180,7 +189,7 @@ type GitLabWorkflowConfig struct {
 type GitLabJob struct {
 	Image         interface{}              `yaml:"image,omitempty"`
 	Stage         string                   `yaml:"stage,omitempty"`
-	Script        []string                 `yaml:"script,omitempty"`
+	Script        gitlab.Script            `yaml:"script,omitempty"`
 	BeforeScript  []string                 `yaml:"before_script,omitempty"`
 	AfterScript   []string                 `yaml:"after_script,omitempty"`
 	Variables     map[string]string        `yaml:"variables,omitempty"`
@@ -192,7 +201,7 @@ type GitLabJob struct {
 	Only          interface{}              `yaml:"only,omitempty"`
 	Except        interface{}              `yaml:"except,omitempty"`
 	When          string                   `yaml:"when,omitempty"`
-	AllowFailure  bool                     `yaml:"allow_failure,omitempty"`
+	AllowFailure  yaml.Node                `yaml:"allow_failure,omitempty"`
 	Timeout       string                   `yaml:"timeout,omitempty"`
 	Retry         interface{}              `yaml:"retry,omitempty"`
 	Parallel      interface{}              `yaml:"parallel,omitempty"`
@@ -267,7 +276,7 @@ func (glp *GitLabPlatform) convertTriggers(glWorkflow GitLabWorkflow) []platform
 	return triggers
 }
 
-func (glp *GitLabPlatform) convertJobs(glWorkflow GitLabWorkflow) []platform.Job {
+func (glp *GitLabPlatform) convertJobs(glWorkflow GitLabWorkflow) ([]platform.Job, error) {
 	var jobs []platform.Job
 
 	// Filter out non-job keys
@@ -291,6 +300,11 @@ func (glp *GitLabPlatform) convertJobs(glWorkflow GitLabWorkflow) []platform.Job
 			continue
 		}
 
+		allow, err := gitlab.ParseAllowFailure(glJob.AllowFailure)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", jobID, err)
+		}
+		unconditional, _ := allow.(bool)
 		job := platform.Job{
 			ID:           jobID,
 			Name:         jobID, // GitLab CI doesn't have separate name field
@@ -298,7 +312,7 @@ func (glp *GitLabPlatform) convertJobs(glWorkflow GitLabWorkflow) []platform.Job
 			Image:        glp.convertImage(glJob.Image),
 			Environment:  glJob.Variables,
 			Dependencies: glJob.Dependencies,
-			AllowFailure: glJob.AllowFailure,
+			AllowFailure: unconditional,
 			Timeout:      glJob.Timeout,
 			Variables: map[string]interface{}{
 				"stage":          glJob.Stage,
@@ -320,6 +334,10 @@ func (glp *GitLabPlatform) convertJobs(glWorkflow GitLabWorkflow) []platform.Job
 				"extends":        glJob.Extends,
 				"resource_group": glJob.ResourceGroup,
 			},
+		}
+
+		if conditional, ok := allow.(map[string]any); ok {
+			job.Variables["allow_failure"] = conditional
 		}
 
 		// Convert needs to dependencies
@@ -344,7 +362,7 @@ func (glp *GitLabPlatform) convertJobs(glWorkflow GitLabWorkflow) []platform.Job
 		jobs = append(jobs, job)
 	}
 
-	return jobs
+	return jobs, nil
 }
 
 func (glp *GitLabPlatform) convertImage(image interface{}) string {
