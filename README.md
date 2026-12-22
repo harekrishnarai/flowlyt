@@ -24,7 +24,7 @@ Presented at AppSec Village DEF CON 33 and Black Hat Europe 2025.
 
 See the [installation guide](https://docs.flowlyt.dev/getting-started/installation) for release binaries, checksum verification, containers and platform requirements. The [quickstart](https://docs.flowlyt.dev/getting-started/quickstart) walks through your first scan and how to verify a fix.
 
-> **Upgrading?** [v2.3.1](https://github.com/harekrishnarai/flowlyt/releases/tag/v2.3.1) fixes empty stdin, GitLab `allow_failure`, Dependabot coverage in MCP and incomplete organization scans. Run `flowlyt --version` to check the binary on your `PATH`.
+> **Upgrading?** [v2.4.0](https://github.com/harekrishnarai/flowlyt/releases/latest) adds `flowlyt setup`, `upgrade`, `info`, `status` and `doctor`. Run `flowlyt --version` to check the binary on your `PATH`, then `flowlyt doctor` after upgrading.
 
 ### Install script (macOS / Linux)
 
@@ -32,12 +32,7 @@ See the [installation guide](https://docs.flowlyt.dev/getting-started/installati
 curl -fsSL https://raw.githubusercontent.com/harekrishnarai/flowlyt/main/scripts/install.sh | sh
 ```
 
-The script downloads the latest release for your platform, verifies its SHA-256 against `checksums.txt` and installs to `~/.local/bin` (override with `FLOWLYT_BIN_DIR`). Set `FLOWLYT_VERSION` to pin a release. Then configure your agents:
-
-```bash
-flowlyt setup        # install the agent skill and MCP config for detected clients
-flowlyt upgrade      # update the binary later
-```
+The script supports macOS and Linux on `amd64` and `arm64`. It needs `curl`, `mktemp` and one SHA-256 tool (`sha256sum`, `shasum` or `openssl`), downloads the matching release binary and `checksums.txt`, verifies the checksum, and atomically replaces `~/.local/bin/flowlyt` (override with `FLOWLYT_BIN_DIR`). Set `FLOWLYT_VERSION` to pin a release. Continue with [Setup for agents and MCP](#setup-for-agents-and-mcp).
 
 ### Homebrew (macOS / Linux)
 
@@ -49,7 +44,7 @@ brew install harekrishnarai/flowlyt/flowlyt
 ### Go
 
 ```bash
-go install github.com/harekrishnarai/flowlyt/v2/cmd/flowlyt@v2.3.1
+go install github.com/harekrishnarai/flowlyt/v2/cmd/flowlyt@v2.4.0
 ```
 
 Or build from source:
@@ -61,6 +56,37 @@ go build -trimpath -o ./bin/flowlyt ./cmd/flowlyt
 export PATH="$PWD/bin:$PATH"
 flowlyt --help
 ```
+
+## Setup for agents and MCP
+
+Configure the optional agent skill and MCP server after installing the CLI:
+
+```bash
+flowlyt setup        # install the skill and MCP config for detected clients
+flowlyt setup --skill --client codex,opencode
+flowlyt setup --mcp --dry-run
+flowlyt setup --upgrade
+```
+
+Supported clients are Codex, OpenCode, Claude Code and Claude Desktop; repeat `--client` or pass a comma-separated list. With no flags, `setup` installs both the skill and MCP configuration and never upgrades implicitly.
+
+Check and maintain the installation:
+
+```bash
+flowlyt upgrade --check   # report whether a newer release exists
+flowlyt upgrade           # update from the latest verified release
+flowlyt info              # build, platform and executable details
+flowlyt status            # agent skill and MCP configuration state
+flowlyt doctor            # validate the installation (--offline skips the release check)
+```
+
+`status` and `doctor` exit `1` when something needs attention; add `--json` for a machine-readable report. On macOS and Linux, the install script is the shortest path:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/harekrishnarai/flowlyt/main/scripts/install.sh | sh
+```
+
+See [Agent setup](https://docs.flowlyt.dev/agents/skill) and [MCP tools](https://docs.flowlyt.dev/agents/mcp).
 
 ## Agent skill
 

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.4.0] - 2026-12-22
+
+[Installation](https://docs.flowlyt.dev/getting-started/installation) · [Agent setup](https://docs.flowlyt.dev/agents/skill) · [MCP tools](https://docs.flowlyt.dev/agents/mcp)
+
+### Added
+
+- `flowlyt setup` installs the agent skill and MCP server configuration for detected clients. Narrow it with `--skill` or `--mcp`, restrict clients with `--client`, preview with `--dry-run`, and optionally upgrade with `--upgrade`.
+- `flowlyt upgrade` updates the binary from the latest verified GitHub release. `--check` reports without writing, and Homebrew-managed installations are left to `brew upgrade`.
+- `flowlyt info`, `flowlyt status` and `flowlyt doctor` report the build and installation details, the agent skill and MCP setup state, and actionable installation problems. `status` and `doctor` exit `1` when something is missing or invalid, and both accept `--json`; `doctor --offline` skips the release check.
+
+### Changed
+
+- Setup file diffs are bounded. Above 100,000 lines on either side, Flowlyt prints the old and new content instead of computing a quadratic line diff.
+
+---
+
 ## [2.3.1] - 2026-12-22
 
 ### Fixed
