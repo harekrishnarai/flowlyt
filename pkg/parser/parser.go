@@ -17,6 +17,7 @@ limitations under the License.
 package parser
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -120,17 +121,21 @@ func (s *Step) UnmarshalYAML(node *yaml.Node) error {
 	return mapping.Decode((*plain)(s))
 }
 
+// ErrNoWorkflows indicates an absent or empty workflows directory.
+var ErrNoWorkflows = errors.New("no workflow files found")
+
 // FindWorkflows searches for GitHub Actions workflow files in a repository
 func FindWorkflows(repoPath string) ([]WorkflowFile, error) {
 	workflowsDir := filepath.Join(repoPath, ".github", "workflows")
 
 	// Check if workflows directory exists
 	if _, err := os.Stat(workflowsDir); os.IsNotExist(err) {
-		return nil, fmt.Errorf("no .github/workflows directory found in %s", repoPath)
+		return nil, fmt.Errorf("%w: no .github/workflows directory found in %s", ErrNoWorkflows, repoPath)
 	}
 
 	// Find all YAML files in the workflows directory
 	var workflows []WorkflowFile
+	var parseErr error
 	err := filepath.Walk(workflowsDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -154,19 +159,13 @@ func FindWorkflows(repoPath string) ([]WorkflowFile, error) {
 
 		// Parse the workflow. A single malformed file must not abort the whole
 		// scan: skip it (with a warning) so the remaining workflows are analyzed.
-		workflow := Workflow{}
-		if err := yaml.Unmarshal(content, &workflow); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: skipping unparseable workflow %s: %v\n", path, err)
+		workflow := WorkflowFile{Path: path, Name: info.Name(), Content: content}
+		if err := ParseWorkflowYAML(&workflow); err != nil {
+			parseErr = fmt.Errorf("unparseable workflow %s: %w", path, err)
+			fmt.Fprintf(os.Stderr, "warning: skipping %v\n", parseErr)
 			return nil
 		}
-
-		// Add to the list of workflows
-		workflows = append(workflows, WorkflowFile{
-			Path:     path,
-			Name:     info.Name(),
-			Content:  content,
-			Workflow: workflow,
-		})
+		workflows = append(workflows, workflow)
 
 		return nil
 	})
@@ -176,7 +175,10 @@ func FindWorkflows(repoPath string) ([]WorkflowFile, error) {
 	}
 
 	if len(workflows) == 0 {
-		return nil, fmt.Errorf("no workflow files found in %s", workflowsDir)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		return nil, fmt.Errorf("%w in %s", ErrNoWorkflows, workflowsDir)
 	}
 
 	return workflows, nil
@@ -199,13 +201,16 @@ func ContinueOnErrorEnabled(v interface{}) bool {
 
 // ParseWorkflowYAML parses a workflow file's YAML content
 func ParseWorkflowYAML(workflow *WorkflowFile) error {
-	var parsedWorkflow Workflow
+	var parsedWorkflow *Workflow
 
 	if err := yaml.Unmarshal(workflow.Content, &parsedWorkflow); err != nil {
 		return fmt.Errorf("failed to parse YAML: %w", err)
 	}
 
-	workflow.Workflow = parsedWorkflow
+	if parsedWorkflow == nil {
+		return errors.New("empty workflow document")
+	}
+	workflow.Workflow = *parsedWorkflow
 	return nil
 }
 
@@ -222,17 +227,15 @@ func LoadWorkflowFromReader(r io.Reader, name string) ([]WorkflowFile, error) {
 		name = "stdin.yml"
 	}
 
-	workflow := Workflow{}
-	if err := yaml.Unmarshal(content, &workflow); err != nil {
+	return loadWorkflow(content, name)
+}
+
+func loadWorkflow(content []byte, name string) ([]WorkflowFile, error) {
+	workflow := WorkflowFile{Path: name, Name: filepath.Base(name), Content: content}
+	if err := ParseWorkflowYAML(&workflow); err != nil {
 		return nil, fmt.Errorf("failed to parse workflow %s: %w", name, err)
 	}
-
-	return []WorkflowFile{{
-		Path:     name,
-		Name:     filepath.Base(name),
-		Content:  content,
-		Workflow: workflow,
-	}}, nil
+	return []WorkflowFile{workflow}, nil
 }
 
 // LoadSingleWorkflow loads and parses a single workflow file
@@ -253,19 +256,5 @@ func LoadSingleWorkflow(filePath string) ([]WorkflowFile, error) {
 		return nil, fmt.Errorf("file %s does not have a YAML extension (.yml or .yaml)", filePath)
 	}
 
-	// Parse the workflow
-	workflow := Workflow{}
-	if err := yaml.Unmarshal(content, &workflow); err != nil {
-		return nil, fmt.Errorf("failed to parse workflow file %s: %w", filePath, err)
-	}
-
-	// Create a workflow file object
-	workflowFile := WorkflowFile{
-		Path:     filePath,
-		Name:     filepath.Base(filePath),
-		Content:  content,
-		Workflow: workflow,
-	}
-
-	return []WorkflowFile{workflowFile}, nil
+	return loadWorkflow(content, filePath)
 }

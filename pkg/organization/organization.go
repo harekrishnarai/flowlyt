@@ -111,7 +111,9 @@ func NewAnalyzer(client *github.Client, cfg *config.Config, maxWorkers int, show
 	}
 }
 
-// AnalyzeOrganization performs security analysis on all repositories in an organization
+// AnalyzeOrganization returns a partial result and an error when no repositories
+// match or any selected repository could not be fully analyzed. Only discovery
+// failures prevent a report from being produced.
 func (a *Analyzer) AnalyzeOrganization(ctx context.Context, orgName string, filter RepositoryFilter) (*OrganizationResult, error) {
 	startTime := time.Now()
 
@@ -128,19 +130,41 @@ func (a *Analyzer) AnalyzeOrganization(ctx context.Context, orgName string, filt
 	// Analyze repositories concurrently
 	results := a.analyzeRepositoriesConcurrently(ctx, repositories)
 
-	// Calculate summary statistics
-	summary := a.calculateSummary(results)
+	result := &OrganizationResult{
+		Organization:      orgName,
+		ScanTime:          startTime,
+		TotalRepositories: len(repositories),
+		RepositoryResults: results,
+	}
+	result.RecalculateSummary()
+	result.Duration = time.Since(startTime)
+	if !result.Complete() && ctx.Err() != nil {
+		return result, ctx.Err()
+	}
+	err = result.coverageError()
+	return result, err
+}
 
-	return &OrganizationResult{
-		Organization:         orgName,
-		ScanTime:             startTime,
-		Duration:             time.Since(startTime),
-		TotalRepositories:    len(repositories),
-		AnalyzedRepositories: a.countAnalyzedRepositories(results),
-		SkippedRepositories:  a.countSkippedRepositories(results),
-		RepositoryResults:    results,
-		Summary:              summary,
-	}, nil
+// Complete reports whether every selected repository was analyzed successfully.
+func (r *OrganizationResult) Complete() bool {
+	return r.TotalRepositories > 0 && r.AnalyzedRepositories == r.TotalRepositories
+}
+
+func (r *OrganizationResult) coverageError() error {
+	if r.Complete() {
+		return nil
+	}
+	if r.TotalRepositories == 0 {
+		return fmt.Errorf("organization analysis incomplete for %q: no repositories matched; check filters and access", r.Organization)
+	}
+	msg := fmt.Sprintf("organization analysis incomplete for %q: %d/%d repositories analyzed, %d skipped",
+		r.Organization, r.AnalyzedRepositories, r.TotalRepositories, r.SkippedRepositories)
+	for _, repo := range r.RepositoryResults {
+		if repo.Error != nil {
+			return fmt.Errorf("%s; %s: %v", msg, repo.Repository.FullName, repo.Error)
+		}
+	}
+	return fmt.Errorf("%s", msg)
 }
 
 // analyzeRepositoriesConcurrently processes multiple repositories in parallel
@@ -188,7 +212,7 @@ func (a *Analyzer) analyzeRepositoriesConcurrently(ctx context.Context, reposito
 			completed++
 
 			if a.progress {
-				fmt.Fprintf(os.Stderr, "\r🔍 Analyzed repositories: %d/%d", completed, len(repositories))
+				fmt.Fprintf(os.Stderr, "\r🔍 Processed repositories: %d/%d", completed, len(repositories))
 				if completed == len(repositories) {
 					fmt.Fprintln(os.Stderr) // New line when complete
 				}
@@ -255,16 +279,14 @@ func (a *Analyzer) analyzeRepository(ctx context.Context, repo github.Repository
 		return result
 	}
 
-	// If no workflow files found, that's not an error - just return empty results
-	if len(workflowContents) == 0 {
-		result.Duration = time.Since(startTime)
-		return result
-	}
-
 	workflowFiles := make([]parser.WorkflowFile, 0, len(workflowContents))
 	for filename, content := range workflowContents {
 		workflow := parser.Workflow{}
 		if parseErr := yaml.Unmarshal(content, &workflow); parseErr != nil {
+			// Keep scanning valid workflows, but don't count this repository as covered.
+			if result.Error == nil {
+				result.Error = fmt.Errorf("failed to parse %s: %w", filename, parseErr)
+			}
 			continue
 		}
 
@@ -278,6 +300,10 @@ func (a *Analyzer) analyzeRepository(ctx context.Context, repo github.Repository
 	}
 
 	result.WorkflowsCount = len(workflowFiles)
+	if result.WorkflowsCount == 0 {
+		result.Duration = time.Since(startTime)
+		return result
+	}
 
 	// Perform actual workflow analysis
 	allFindings := []rules.Finding{}
@@ -304,21 +330,15 @@ func (a *Analyzer) analyzeRepository(ctx context.Context, repo github.Repository
 	}
 
 	// Enrich using AST insights (reachability, metadata, data flow)
-	if len(workflowFiles) > 0 {
-		insights := astutil.CollectInsights(workflowFiles)
-		if len(insights) > 0 {
-			if filtered, suppressed := astutil.FilterFindingsByReachability(insights, allFindings); suppressed > 0 {
-				allFindings = filtered
-			}
+	if insights := astutil.CollectInsights(workflowFiles); len(insights) > 0 {
+		if filtered, suppressed := astutil.FilterFindingsByReachability(insights, allFindings); suppressed > 0 {
+			allFindings = filtered
+		}
 
-			allFindings = astutil.EnrichFindingsWithMetadata(allFindings, insights)
+		allFindings = astutil.EnrichFindingsWithMetadata(allFindings, insights)
 
-			if astFlows := astutil.GenerateDataFlowFindings(insights); len(astFlows) > 0 {
-				enabled := filterEnabledByRule(astFlows, a.config)
-				if len(enabled) > 0 {
-					allFindings = append(allFindings, enabled...)
-				}
-			}
+		if astFlows := astutil.GenerateDataFlowFindings(insights); len(astFlows) > 0 {
+			allFindings = append(allFindings, filterEnabledByRule(astFlows, a.config)...)
 		}
 	}
 
@@ -338,7 +358,7 @@ func (a *Analyzer) analyzeRepository(ctx context.Context, repo github.Repository
 	}
 
 	result.Findings = allFindings
-	result.RulesCount = len(rules.StandardRules())
+	result.RulesCount = len(standardRules)
 	result.Duration = time.Since(startTime)
 	return result
 }
@@ -362,7 +382,9 @@ func (r *OrganizationResult) RecalculateSummary() {
 	var a Analyzer
 	r.Summary = a.calculateSummary(r.RepositoryResults)
 	r.AnalyzedRepositories = a.countAnalyzedRepositories(r.RepositoryResults)
-	r.SkippedRepositories = a.countSkippedRepositories(r.RepositoryResults)
+	// Cancellation can leave selected repositories without a result.
+	r.TotalRepositories = max(r.TotalRepositories, len(r.RepositoryResults))
+	r.SkippedRepositories = r.TotalRepositories - r.AnalyzedRepositories
 }
 
 // calculateSummary computes organization-level statistics
@@ -379,11 +401,7 @@ func (a *Analyzer) calculateSummary(results []RepositoryResult) OrganizationSumm
 
 	// Process each repository result
 	for _, result := range results {
-		if result.Error != nil {
-			continue // Skip repositories with errors
-		}
-
-		// Count findings by severity
+		// Keep findings from valid workflows even when another failed to parse.
 		repoFindings := len(result.Findings)
 		summary.TotalFindings += repoFindings
 
@@ -409,6 +427,10 @@ func (a *Analyzer) calculateSummary(results []RepositoryResult) OrganizationSumm
 			} else if severity == "HIGH" {
 				highCount++
 			}
+		}
+
+		if result.Error != nil {
+			continue // Incomplete repositories cannot be classified as clean.
 		}
 
 		// Calculate repository risk level
@@ -474,9 +496,6 @@ func (a *Analyzer) generateTopFindings(findingCounts map[string]map[string]int, 
 	}
 	meta := make(map[string]ruleMeta)
 	for _, result := range results {
-		if result.Error != nil {
-			continue
-		}
 		for _, finding := range result.Findings {
 			if _, ok := meta[finding.RuleID]; !ok {
 				meta[finding.RuleID] = ruleMeta{
@@ -528,16 +547,6 @@ func (a *Analyzer) countAnalyzedRepositories(results []RepositoryResult) int {
 	count := 0
 	for _, result := range results {
 		if result.Error == nil {
-			count++
-		}
-	}
-	return count
-}
-
-func (a *Analyzer) countSkippedRepositories(results []RepositoryResult) int {
-	count := 0
-	for _, result := range results {
-		if result.Error != nil {
 			count++
 		}
 	}

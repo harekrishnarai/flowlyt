@@ -18,6 +18,7 @@ package gitlab
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,7 +44,7 @@ type GitLabWorkflow struct {
 type GitLabJob struct {
 	Stage        string                   `yaml:"stage"`
 	Image        interface{}              `yaml:"image"`
-	Script       []string                 `yaml:"script"`
+	Script       Script                   `yaml:"script"`
 	BeforeScript []string                 `yaml:"before_script"`
 	AfterScript  []string                 `yaml:"after_script"`
 	Variables    map[string]interface{}   `yaml:"variables"`
@@ -51,7 +52,7 @@ type GitLabJob struct {
 	Only         interface{}              `yaml:"only"`
 	Except       interface{}              `yaml:"except"`
 	When         string                   `yaml:"when"`
-	Allow        map[string]interface{}   `yaml:"allow_failure"`
+	Allow        yaml.Node                `yaml:"allow_failure"`
 	Artifacts    map[string]interface{}   `yaml:"artifacts"`
 	Cache        map[string]interface{}   `yaml:"cache"`
 	Services     []interface{}            `yaml:"services"`
@@ -60,12 +61,62 @@ type GitLabJob struct {
 	Environment  map[string]interface{}   `yaml:"environment"`
 }
 
+// Script accepts a single GitLab command or a list of commands.
+type Script []string
+
+func (s *Script) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind == yaml.ScalarNode && node.ShortTag() == "!!str" {
+		*s = Script{node.Value}
+		return nil
+	}
+	return node.Decode((*[]string)(s))
+}
+
+// ParseAllowFailure preserves conditional exit codes separately from unconditional true.
+func ParseAllowFailure(node yaml.Node) (any, error) {
+	if node.IsZero() {
+		return nil, nil
+	}
+	var value any
+	if err := node.Decode(&value); err != nil {
+		return nil, fmt.Errorf("allow_failure: %w", err)
+	}
+	switch v := value.(type) {
+	case bool:
+		return v, nil
+	case map[string]any:
+		if len(v) == 1 {
+			switch codes := v["exit_codes"].(type) {
+			case int:
+				return v, nil
+			case []any:
+				for _, code := range codes {
+					if _, ok := code.(int); !ok {
+						return nil, fmt.Errorf("allow_failure.exit_codes must contain integers")
+					}
+				}
+				if len(codes) > 0 {
+					return v, nil
+				}
+			}
+		}
+	}
+	return nil, fmt.Errorf("allow_failure must be a boolean or an exit_codes mapping with an integer or list of integers")
+}
+
 // ParseGitLabWorkflowContent parses GitLab CI YAML into the common workflow
 // representation. It is the in-memory counterpart of [FindGitLabWorkflows],
 // used when the content comes from stdin or an MCP request.
 func ParseGitLabWorkflowContent(content []byte, path string) (parser.WorkflowFile, error) {
-	gitlabWorkflow := GitLabWorkflow{}
+	var gitlabWorkflow *GitLabWorkflow
 	if err := yaml.Unmarshal(content, &gitlabWorkflow); err != nil {
+		return parser.WorkflowFile{}, fmt.Errorf("failed to parse GitLab CI file %s: %w", path, err)
+	}
+	if gitlabWorkflow == nil {
+		return parser.WorkflowFile{}, fmt.Errorf("empty GitLab CI workflow document: %s", path)
+	}
+	workflow, err := convertGitLabToWorkflow(*gitlabWorkflow)
+	if err != nil {
 		return parser.WorkflowFile{}, fmt.Errorf("failed to parse GitLab CI file %s: %w", path, err)
 	}
 
@@ -73,7 +124,7 @@ func ParseGitLabWorkflowContent(content []byte, path string) (parser.WorkflowFil
 		Path:     path,
 		Name:     filepath.Base(path),
 		Content:  content,
-		Workflow: convertGitLabToWorkflow(gitlabWorkflow),
+		Workflow: workflow,
 	}, nil
 }
 
@@ -96,21 +147,11 @@ func FindGitLabWorkflows(repoPath string) ([]parser.WorkflowFile, error) {
 				return nil, fmt.Errorf("failed to read GitLab CI file %s: %w", filePath, err)
 			}
 
-			// Parse GitLab CI YAML
-			gitlabWorkflow := GitLabWorkflow{}
-			if err := yaml.Unmarshal(content, &gitlabWorkflow); err != nil {
-				return nil, fmt.Errorf("failed to parse GitLab CI file %s: %w", filePath, err)
+			workflow, err := ParseGitLabWorkflowContent(content, filePath)
+			if err != nil {
+				return nil, err
 			}
-
-			// Convert to common WorkflowFile format
-			workflow := convertGitLabToWorkflow(gitlabWorkflow)
-
-			workflows = append(workflows, parser.WorkflowFile{
-				Path:     filePath,
-				Name:     filename,
-				Content:  content,
-				Workflow: workflow,
-			})
+			workflows = append(workflows, workflow)
 		}
 	}
 
@@ -122,11 +163,15 @@ func FindGitLabWorkflows(repoPath string) ([]parser.WorkflowFile, error) {
 }
 
 // convertGitLabToWorkflow converts GitLab CI structure to common workflow format
-func convertGitLabToWorkflow(gitlab GitLabWorkflow) parser.Workflow {
+func convertGitLabToWorkflow(gitlab GitLabWorkflow) (parser.Workflow, error) {
 	jobs := make(map[string]parser.Job)
 
 	// Convert GitLab jobs to common format
 	for jobName, gitlabJob := range gitlab.Jobs {
+		allow, err := ParseAllowFailure(gitlabJob.Allow)
+		if err != nil {
+			return parser.Workflow{}, fmt.Errorf("%s: %w", jobName, err)
+		}
 		// Skip if it's not a job (e.g., global keys)
 		if isGlobalKey(jobName) {
 			continue
@@ -174,17 +219,18 @@ func convertGitLabToWorkflow(gitlab GitLabWorkflow) parser.Workflow {
 		}
 
 		jobs[jobName] = parser.Job{
-			Name:   jobName,
-			RunsOn: runsOn,
-			Steps:  steps,
-			Env:    env,
+			ContinueOnError: allow,
+			Name:            jobName,
+			RunsOn:          runsOn,
+			Steps:           steps,
+			Env:             env,
 		}
 	}
 
 	return parser.Workflow{
 		Name: "GitLab CI Pipeline",
 		Jobs: jobs,
-	}
+	}, nil
 }
 
 // isGlobalKey checks if a key is a global GitLab CI key, not a job
@@ -222,22 +268,25 @@ func LoadSingleGitLabWorkflow(filePath string) ([]parser.WorkflowFile, error) {
 		return nil, fmt.Errorf("file %s does not have a YAML extension (.yml or .yaml)", filePath)
 	}
 
-	// Parse GitLab CI YAML
-	gitlabWorkflow := GitLabWorkflow{}
-	if err := yaml.Unmarshal(content, &gitlabWorkflow); err != nil {
-		return nil, fmt.Errorf("failed to parse GitLab CI file %s: %w", filePath, err)
+	return loadGitLabWorkflow(content, filePath)
+}
+
+// LoadGitLabWorkflowFromReader parses a single GitLab CI stream.
+func LoadGitLabWorkflowFromReader(r io.Reader, name string) ([]parser.WorkflowFile, error) {
+	content, err := io.ReadAll(r)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read GitLab CI workflow: %w", err)
 	}
-
-	// Convert to common format
-	workflow := convertGitLabToWorkflow(gitlabWorkflow)
-
-	// Create a workflow file object
-	workflowFile := parser.WorkflowFile{
-		Path:     filePath,
-		Name:     filepath.Base(filePath),
-		Content:  content,
-		Workflow: workflow,
+	if name == "" {
+		name = "stdin.yml"
 	}
+	return loadGitLabWorkflow(content, name)
+}
 
-	return []parser.WorkflowFile{workflowFile}, nil
+func loadGitLabWorkflow(content []byte, name string) ([]parser.WorkflowFile, error) {
+	workflow, err := ParseGitLabWorkflowContent(content, name)
+	if err != nil {
+		return nil, err
+	}
+	return []parser.WorkflowFile{workflow}, nil
 }

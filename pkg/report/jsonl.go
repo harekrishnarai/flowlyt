@@ -39,12 +39,13 @@ type JSONLFinding struct {
 // JSONLSummary is the final record of the newline-delimited JSON output. Its
 // explicit type discriminator lets consumers tell it apart from a finding.
 type JSONLSummary struct {
-	SchemaVersion   string        `json:"schema_version"`
-	Type            string        `json:"type"`
-	Repository      string        `json:"repository"`
-	Summary         ResultSummary `json:"summary"`
-	SuppressedCount int           `json:"suppressedCount"`
-	GeneratedByAST  int           `json:"astGeneratedCount"`
+	SchemaVersion        string                `json:"schema_version"`
+	Type                 string                `json:"type"`
+	Repository           string                `json:"repository"`
+	Summary              ResultSummary         `json:"summary"`
+	SuppressedCount      int                   `json:"suppressedCount"`
+	GeneratedByAST       int                   `json:"astGeneratedCount"`
+	OrganizationCoverage *OrganizationCoverage `json:"organizationCoverage,omitempty"`
 }
 
 // generateJSONLReport writes one JSON object per finding followed by a summary
@@ -64,12 +65,13 @@ func (g *Generator) generateJSONLReport() error {
 	}
 
 	if err := encoder.Encode(JSONLSummary{
-		SchemaVersion:   SchemaVersionFinding,
-		Type:            "summary",
-		Repository:      g.Result.Repository,
-		Summary:         g.Result.Summary,
-		SuppressedCount: g.Result.SuppressedCount,
-		GeneratedByAST:  g.Result.GeneratedByAST,
+		SchemaVersion:        SchemaVersionFinding,
+		Type:                 "summary",
+		Repository:           g.Result.Repository,
+		Summary:              g.Result.Summary,
+		SuppressedCount:      g.Result.SuppressedCount,
+		GeneratedByAST:       g.Result.GeneratedByAST,
+		OrganizationCoverage: g.Result.OrganizationCoverage,
 	}); err != nil {
 		return fmt.Errorf("failed to marshal JSONL summary: %w", err)
 	}

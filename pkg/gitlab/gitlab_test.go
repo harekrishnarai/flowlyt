@@ -19,10 +19,40 @@ package gitlab
 import (
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/harekrishnarai/flowlyt/v2/pkg/parser"
 )
+
+func TestGitLabWorkflowDocuments(t *testing.T) {
+	for _, input := range []string{"", " \n", "# only", "null"} {
+		if _, err := LoadGitLabWorkflowFromReader(strings.NewReader(input), ""); err == nil {
+			t.Errorf("accepted %q", input)
+		}
+	}
+	const job = "build:\n  script: make\n  allow_failure: "
+	for _, invalid := range []string{"null", "1", "wrong", `"true"`, "[1]", "{}", "{other: 1}", "{exit_codes: true}", "{exit_codes: []}", "{exit_codes: [1, '2']}"} {
+		if _, err := ParseGitLabWorkflowContent([]byte(job+invalid), "pipeline.yml"); err == nil || !strings.Contains(err.Error(), "allow_failure") {
+			t.Errorf("allow_failure %s: %v", invalid, err)
+		}
+	}
+	for input, want := range map[string]any{
+		"false": false, "true": true,
+		"{exit_codes: 137}":    map[string]any{"exit_codes": 137},
+		"{exit_codes: [1, 2]}": map[string]any{"exit_codes": []any{1, 2}},
+	} {
+		files, err := LoadGitLabWorkflowFromReader(strings.NewReader(job+input), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := files[0].Workflow.Jobs["build"]
+		if !reflect.DeepEqual(got.ContinueOnError, want) || len(got.Steps) != 1 || got.Steps[0].Run != "make" {
+			t.Errorf("allow_failure %s: %+v", input, got)
+		}
+	}
+}
 
 func TestFindGitLabWorkflows(t *testing.T) {
 	// Create a temporary directory for testing

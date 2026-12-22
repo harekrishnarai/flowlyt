@@ -381,7 +381,7 @@ func TestGenerateTopFindings(t *testing.T) {
 			},
 		},
 		{
-			// Repositories with errors must be ignored.
+			// A rule absent from findingCounts must not appear in the ranking.
 			Repository: github.RepositoryInfo{FullName: "org/broken"},
 			Error:      context.DeadlineExceeded,
 			Findings:   []rules.Finding{{RuleID: "SHOULD_BE_IGNORED"}},
@@ -430,6 +430,32 @@ func TestGenerateTopFindings_Empty(t *testing.T) {
 	a := &Analyzer{}
 	if got := a.generateTopFindings(map[string]map[string]int{}, nil); len(got) != 0 {
 		t.Errorf("expected no top findings for empty input, got %v", got)
+	}
+}
+
+func TestIncompleteRepositorySummary(t *testing.T) {
+	result := OrganizationResult{
+		TotalRepositories: 3, // One worker never reported back.
+		RepositoryResults: []RepositoryResult{
+			{Repository: github.RepositoryInfo{FullName: "org/ok"}},
+			{
+				Repository:     github.RepositoryInfo{FullName: "org/partial"},
+				WorkflowsCount: 1,
+				Findings:       []rules.Finding{{RuleID: "R1", Severity: rules.High}},
+				Error:          context.DeadlineExceeded,
+			},
+		},
+	}
+	result.RecalculateSummary()
+	if result.Complete() || result.AnalyzedRepositories != 1 || result.SkippedRepositories != 2 {
+		t.Fatalf("incorrect coverage: %+v", result)
+	}
+	summary := result.Summary
+	if summary.TotalFindings != 1 || summary.FindingsBySeverity["HIGH"] != 1 || len(summary.TopFindings) != 1 {
+		t.Errorf("partial findings lost: %+v", summary)
+	}
+	if len(summary.RiskDistribution) != 1 || summary.RiskDistribution[0].Repository.FullName != "org/ok" {
+		t.Errorf("incomplete repositories must not receive a risk rating: %+v", summary.RiskDistribution)
 	}
 }
 
