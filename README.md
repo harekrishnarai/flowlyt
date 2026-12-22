@@ -24,7 +24,7 @@ Presented at AppSec Village DEF CON 33 and Black Hat Europe 2025.
 
 See the [installation guide](https://docs.flowlyt.dev/getting-started/installation) for release binaries, checksum verification, containers and platform requirements. The [quickstart](https://docs.flowlyt.dev/getting-started/quickstart) walks through your first scan and how to verify a fix.
 
-> **Upgrading?** [v2.4.1](https://github.com/harekrishnarai/flowlyt/releases/latest) adds `flowlyt setup`, `upgrade`, `info`, `status` and `doctor`. Run `flowlyt --version` to check the binary on your `PATH`, then `flowlyt doctor` after upgrading.
+> **Upgrading?** [v2.4.2](CHANGELOG.md#242---2026-12-22) adds directory targets, speeds up repository scans and fixes GitHub Action severity gates. Run `flowlyt --version` to check the binary on your `PATH`, then `flowlyt doctor` after upgrading. [Installation and upgrades](https://docs.flowlyt.dev/getting-started/installation).
 
 ### Install script (macOS / Linux)
 
@@ -44,7 +44,7 @@ brew install harekrishnarai/flowlyt/flowlyt
 ### Go
 
 ```bash
-go install github.com/harekrishnarai/flowlyt/v2/cmd/flowlyt@v2.4.1
+go install github.com/harekrishnarai/flowlyt/v2/cmd/flowlyt@latest
 ```
 
 Or build from source:
@@ -169,6 +169,8 @@ flowlyt scan --repo ./my-repo --fail-on HIGH
 With `--fail-on`, the command exits with code `2` when any finding is at or
 above the given severity (`info`, `low`, `medium`, `high`, `critical`). Without
 it, findings never change the exit code.
+
+Check stderr for incomplete coverage. If GitHub rate-limits the scan, retry after the quota resets before relying on release, tag or archive checks. The [GitHub Action](https://docs.flowlyt.dev/integrations/github-actions) passes `fail-on-severity` to the CLI and fails on scanner errors even if a previous report exists.
 
 ### Run as an MCP server
 

@@ -1,240 +1,69 @@
 # Installation & Quick Start
 
-This guide will help you install Flowlyt and get started with your first security scan.
+Choose one installation method. See the [installation guide](https://docs.flowlyt.dev/getting-started/installation) for release assets, SHA-256 checks, signature verification and platform support. The release binaries are standalone executables, not tar archives.
 
-## Installation Methods
+## Install Flowlyt
 
-### Option 1: One-line installer (macOS / Linux)
+### macOS or Linux
 
-```bash
+```sh
 curl -fsSL https://raw.githubusercontent.com/harekrishnarai/flowlyt/main/scripts/install.sh | sh
 ```
 
-The installer detects your OS and architecture, downloads the matching release binary, verifies its SHA-256 against the published `checksums.txt`, and installs it to `~/.local/bin` (override with `FLOWLYT_BIN_DIR`). Pin a release with `FLOWLYT_VERSION=v2.3.1`. After installing, run `flowlyt setup` to install the agent skill and MCP configuration for detected clients.
+The installer verifies the downloaded binary against the release checksums. It installs to `~/.local/bin` unless you set `FLOWLYT_BIN_DIR`. Add the install directory to `PATH`. To pin a published version, set `FLOWLYT_VERSION` on the `sh` command.
 
-### Option 2: Using Pre-built Binaries (Recommended)
+### Homebrew
 
-Download the latest release from the [GitHub Releases page](https://github.com/harekrishnarai/flowlyt/releases).
-
-```bash
-# Example for Linux amd64
-wget https://github.com/harekrishnarai/flowlyt/releases/latest/download/flowlyt-linux-amd64.tar.gz
-tar -xzf flowlyt-linux-amd64.tar.gz
-sudo mv flowlyt /usr/local/bin/
+```sh
+brew install harekrishnarai/flowlyt/flowlyt
 ```
 
-### Option 3: Using Go Package Manager
+For an existing installation, use `brew update && brew upgrade harekrishnarai/flowlyt/flowlyt`. `brew update` alone refreshes the catalog, not the installed binary.
 
-> **⚠️ Important**: Due to Go module proxy cache issues, using `go install @latest` may install an incorrect version (v1.0.0) instead of the actual latest version. Use the workaround below:
+### Go 1.26 or newer
 
-```bash
-# Recommended method (bypasses proxy cache issues)
-GOPRIVATE=github.com/harekrishnarai/flowlyt go install github.com/harekrishnarai/flowlyt/v2/cmd/flowlyt@latest
-
-# Alternative: install specific version
-go install github.com/harekrishnarai/flowlyt/v2/cmd/flowlyt@v0.0.7
+```sh
+go install github.com/harekrishnarai/flowlyt/v2/cmd/flowlyt@latest
 ```
 
-This installs the `flowlyt` binary to your `$GOPATH/bin` directory. Ensure `$GOPATH/bin` is in your system's `PATH`.
+Use the directory printed by `go env GOBIN`, or `$(go env GOPATH)/bin` if it is empty. From a source checkout, build with `go build -trimpath -o ./bin/flowlyt ./cmd/flowlyt`.
 
-### Option 4: Building from Source
+### Docker
 
-```bash
-# Clone the repository
-git clone https://github.com/harekrishnarai/flowlyt.git
-cd flowlyt
+Mount your checkout read-only. The container does not see host files by default.
 
-# Install dependencies
-go mod download
-
-# Build the binary
-go build -o flowlyt ./cmd/flowlyt
-
-# (Optional) Install globally
-sudo mv flowlyt /usr/local/bin/
+```sh
+docker run --rm -v "$PWD:/repo:ro" ghcr.io/harekrishnarai/flowlyt:latest scan --repo /repo
 ```
 
-### Option 5: Using Docker
+## Verify the installation
 
-```bash
-# Pull the latest image
-docker pull harekrishnarai/flowlyt:latest
-
-# Run a scan
-docker run --rm -v $(pwd):/repo harekrishnarai/flowlyt scan --repo /repo
-```
-
-## Quick Start Guide
-
-### 1. Verify Installation
-
-```bash
+```sh
 flowlyt --version
-# Output: flowlyt version 0.0.1
+flowlyt info
+flowlyt doctor --offline
+flowlyt scan --help
 ```
 
-### 2. Your First Scan
+Starting with v2.4.2, interactive help, version and CLI scans show the version and Git commit. `flowlyt info` also shows the executable SHA-256. If an older version runs, check `type -a flowlyt` and restart your agent after upgrading.
 
-**Scan a local repository:**
-```bash
-# Basic repository scan
-flowlyt --repo ./my-repository
+## Scan a checkout
 
-# Scan current directory
-flowlyt --repo .
+```sh
+flowlyt scan --repo .
+flowlyt scan --repo . --platform gitlab
+flowlyt scan --workflow .github/workflows/ci.yml
+flowlyt scan --workflow - < .github/workflows/ci.yml
 ```
 
-**Scan a remote repository:**
-```bash
-# GitHub repository
-flowlyt --url https://github.com/user/repository
+With v2.4.2, `flowlyt scan` and `flowlyt scan .` also scan the current repository. Choose a single target. Repository scans include agent configuration; single-file scans do not. Select rules in [configuration](https://docs.flowlyt.dev/reference/configuration), not with `--enable-rules` or `--disable-rules`.
 
-# GitLab repository
-flowlyt --platform gitlab --url https://gitlab.com/user/repository
+## Automate a check
+
+```sh
+flowlyt scan --repo . --output json --output-file flowlyt.json --fail-on HIGH
 ```
 
-**Scan a specific workflow file:**
-```bash
-# GitHub Actions workflow
-flowlyt --workflow .github/workflows/ci.yml
+Exit `2` indicates a reported high or critical finding. Exit `1` means the scan failed. Exit `0` means no reported finding met the threshold, not that every check ran. Keep stderr separate and investigate warnings about incomplete coverage. Treat reports as sensitive.
 
-# GitLab CI/CD pipeline
-flowlyt --platform gitlab --workflow .gitlab-ci.yml
-```
-
-### 3. Understanding the Output
-
-A typical scan produces output like this:
-
-```
-🔍 Flowlyt - Multi-Platform CI/CD Security Analyzer
-Platform: GITHUB
-=======================================
-
-► SCAN INFORMATION
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Repository:          ./my-repo
-Scan Time:           Thu, 10 Jul 2025 16:00:00 IST
-Duration:            45ms
-Workflows Analyzed:  3
-Rules Applied:       12
-
-► SUMMARY
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  SEVERITY | COUNT | INDICATOR       
------------+-------+-----------------
-  CRITICAL |   2   | ██████████████  
-  HIGH     |   3   | ██████████████  
-  MEDIUM   |   1   | ████            
-  LOW      |   0   |                 
-  INFO     |   0   |                 
-  TOTAL    |   6   |                 
-
-► FINDINGS
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-[CRITICAL] Hardcoded Secret
-File: .github/workflows/deploy.yml (Line 25)
-Evidence: GITHUB_TOKEN=ghp_xxxxxxxxxxxxxxxxxxxx
-Remediation: Use GitHub secrets instead of hardcoded tokens
-```
-
-### 4. Common Usage Patterns
-
-**Filter by severity:**
-```bash
-# Show only high and critical issues
-flowlyt --repo . --min-severity HIGH
-
-# Show only critical issues
-flowlyt --repo . --min-severity CRITICAL
-```
-
-**Generate reports:**
-```bash
-# JSON report
-flowlyt --repo . --output json --output-file security-report.json
-
-# Markdown report
-flowlyt --repo . --output markdown --output-file security-report.md
-```
-
-**Rule management:**
-```bash
-# Disable specific rules
-flowlyt --repo . --disable-rules UNPINNED_ACTION,HARDCODED_SECRET
-
-# Enable only specific rules
-flowlyt --repo . --enable-rules MALICIOUS_BASE64_DECODE,BROAD_PERMISSIONS
-```
-
-## Platform-Specific Usage
-
-### GitHub Actions
-
-```bash
-# Default - automatically detects GitHub Actions
-flowlyt --repo ./github-project
-
-# Explicit platform specification
-flowlyt --platform github --repo ./github-project
-
-# Scan specific workflow
-flowlyt --workflow .github/workflows/ci.yml
-```
-
-### GitLab CI/CD
-
-```bash
-# GitLab.com repository
-flowlyt --platform gitlab --repo ./gitlab-project
-
-# On-premise GitLab instance
-flowlyt --platform gitlab --gitlab-instance https://gitlab.company.com --repo ./project
-
-# Scan GitLab CI file
-flowlyt --platform gitlab --workflow .gitlab-ci.yml
-```
-
-## Next Steps
-
-1. **Learn about Configuration**: Set up a [`.flowlyt.yml` configuration file](../reference/configuration.md)
-2. **Explore Security Rules**: Understand the [built-in security rules](../reference/security-rules.md)
-3. **Custom Rules**: Create [custom security rules](../reference/custom-rules.md) for your organization
-4. **CI/CD Integration**: Integrate Flowlyt into your [CI/CD pipeline](../integrations/cicd-integration.md)
-
-## Troubleshooting
-
-### Common Issues
-
-**Command not found:**
-```bash
-# Check if flowlyt is in PATH
-which flowlyt
-
-# Add to PATH if using Go install
-export PATH=$PATH:$(go env GOPATH)/bin
-```
-
-**Permission denied:**
-```bash
-# Make binary executable
-chmod +x flowlyt
-
-# Or install with proper permissions
-sudo install flowlyt /usr/local/bin/
-```
-
-**Docker issues:**
-```bash
-# Ensure proper volume mounting
-docker run --rm -v $(pwd):/repo harekrishnarai/flowlyt scan --repo /repo
-
-# For Windows users
-docker run --rm -v %cd%:/repo harekrishnarai/flowlyt scan --repo /repo
-```
-
-For more troubleshooting help, see the [Troubleshooting Guide](troubleshooting.md).
-
----
-
-**Next:** [Multi-Platform Support](../features/multi-platform-support.md)
+For agents, preview `flowlyt setup --dry-run` before installing the [skill](https://docs.flowlyt.dev/agents/skill) or configuring [MCP](https://docs.flowlyt.dev/agents/mcp). See [troubleshooting](https://docs.flowlyt.dev/reference/troubleshooting) for installation and scan errors.
