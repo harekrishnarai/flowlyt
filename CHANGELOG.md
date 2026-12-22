@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.4.2] - 2026-12-22
+
+### Fixed
+
+- `flowlyt scan` now scans the current directory. `flowlyt scan ./project` accepts a directory instead of `--repo`. Interactive help, version and scan output show the version and short Git commit automatically; redirected version output, structured reports and MCP stay banner-free.
+- Repository scans overlap agent file discovery with workflow analysis and share GitHub action metadata within a scan. A GitHub rate-limit warning on stderr means those checks are incomplete.
+- Agent discovery skips symlinks. A repository with agent configuration and only malformed GitHub workflows no longer reports a successful workflow scan.
+- Shell checks distinguish root deletion from cleanup of specific directories and shell `eval` from unrelated subcommands. Quoted file operations and credential references are checked in context.
+- The composite GitHub Action passes `fail-on-severity` to the scanner, reports exit code `2` for a threshold hit and fails on scanner errors or missing reports. Comments and issues treat input values as data, not JavaScript.
+
+---
+
 ## [2.4.1] - 2026-12-22
 
 ### Fixed
