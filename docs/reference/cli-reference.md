@@ -8,6 +8,47 @@ Complete reference for Flowlyt's command-line interface, including all commands,
 |---------|-------------|---------|
 | `scan` | Scan repository or workflow files | `flowlyt scan ./my-repo` |
 | `analyze-org` | Analyze all repositories in an organization | `flowlyt analyze-org --organization mycompany` |
+| `setup` | Install the agent skill and MCP configuration | `flowlyt setup --dry-run` |
+| `upgrade` | Upgrade Flowlyt from GitHub releases | `flowlyt upgrade --check` |
+
+## setup and upgrade Commands
+
+`setup` installs the Flowlyt agent skill and merges the Flowlyt MCP server into detected client configurations. `upgrade` replaces the running binary with the latest verified GitHub release. Neither command runs implicitly: `scan` and `mcp` output is never mixed with the branded setup banner.
+
+### Usage
+```bash
+flowlyt setup [--skill] [--mcp] [--upgrade] [--dry-run] [--yes] [--client codex,opencode,claude-code,claude-desktop]
+flowlyt upgrade [--check] [--yes]
+```
+
+### Flags
+
+| Command | Flag | Description |
+|---------|------|-------------|
+| `setup` | `--skill` | Install the agent skill only |
+| `setup` | `--mcp` | Configure MCP clients only |
+| `setup` | `--upgrade` | Also upgrade the binary (never implicit) |
+| `setup` | `--dry-run` | Print planned changes without writing |
+| `setup` | `--yes`, `-y` | Skip confirmation prompts |
+| `setup` | `--client` | Restrict to clients (repeatable or comma-separated) |
+| `upgrade` | `--check` | Only report whether a newer release exists |
+| `upgrade` | `--yes`, `-y` | Skip the confirmation prompt |
+
+With no flags, `setup` installs the skill and MCP configuration for detected clients. Supported clients are Codex (`~/.codex/config.toml`), OpenCode (`~/.config/opencode/opencode.json`), Claude Code (`~/.claude.json`, skill under `~/.claude/skills`) and Claude Desktop (`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS). Skills shared by Codex and OpenCode live in `~/.agents/skills/flowlyt/SKILL.md`.
+
+Modified files are backed up once to `<file>.flowlyt-backup`; malformed JSON is refused rather than overwritten. `upgrade` refuses Homebrew-managed binaries and prints the `brew upgrade` command instead.
+
+### Examples
+```bash
+# Preview everything setup would do
+flowlyt setup --dry-run
+
+# Skill only, for Codex and OpenCode
+flowlyt setup --skill --client codex,opencode
+
+# Check for a newer release without writing
+flowlyt upgrade --check
+```
 
 ## analyze-org Command
 

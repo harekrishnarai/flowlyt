@@ -4,7 +4,15 @@ This guide will help you install Flowlyt and get started with your first securit
 
 ## Installation Methods
 
-### Option 1: Using Pre-built Binaries (Recommended)
+### Option 1: One-line installer (macOS / Linux)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/harekrishnarai/flowlyt/main/scripts/install.sh | sh
+```
+
+The installer detects your OS and architecture, downloads the matching release binary, verifies its SHA-256 against the published `checksums.txt`, and installs it to `~/.local/bin` (override with `FLOWLYT_BIN_DIR`). Pin a release with `FLOWLYT_VERSION=v2.3.1`. After installing, run `flowlyt setup` to install the agent skill and MCP configuration for detected clients.
+
+### Option 2: Using Pre-built Binaries (Recommended)
 
 Download the latest release from the [GitHub Releases page](https://github.com/harekrishnarai/flowlyt/releases).
 
@@ -15,7 +23,7 @@ tar -xzf flowlyt-linux-amd64.tar.gz
 sudo mv flowlyt /usr/local/bin/
 ```
 
-### Option 2: Using Go Package Manager
+### Option 3: Using Go Package Manager
 
 > **⚠️ Important**: Due to Go module proxy cache issues, using `go install @latest` may install an incorrect version (v1.0.0) instead of the actual latest version. Use the workaround below:
 
@@ -29,7 +37,7 @@ go install github.com/harekrishnarai/flowlyt/v2/cmd/flowlyt@v0.0.7
 
 This installs the `flowlyt` binary to your `$GOPATH/bin` directory. Ensure `$GOPATH/bin` is in your system's `PATH`.
 
-### Option 3: Building from Source
+### Option 4: Building from Source
 
 ```bash
 # Clone the repository
@@ -46,7 +54,7 @@ go build -o flowlyt ./cmd/flowlyt
 sudo mv flowlyt /usr/local/bin/
 ```
 
-### Option 4: Using Docker
+### Option 5: Using Docker
 
 ```bash
 # Pull the latest image
