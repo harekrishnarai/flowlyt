@@ -13,6 +13,7 @@ RUN go mod download
 
 COPY cmd/ ./cmd/
 COPY pkg/ ./pkg/
+COPY skills/ ./skills/
 ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /flowlyt ./cmd/flowlyt
 
