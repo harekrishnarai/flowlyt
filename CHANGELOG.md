@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.4.1] - 2026-12-22
+
+### Fixed
+
+- The container image builds again: the slimmed Dockerfile now copies the embedded `skills` package required by `flowlyt setup`.
+
+---
+
 ## [2.4.0] - 2026-12-22
 
 [Installation](https://docs.flowlyt.dev/getting-started/installation) · [Agent setup](https://docs.flowlyt.dev/agents/skill) · [MCP tools](https://docs.flowlyt.dev/agents/mcp)

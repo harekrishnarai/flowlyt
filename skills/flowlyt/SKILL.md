@@ -32,7 +32,7 @@ jq '{workflowsCount,summary,findings:[.findings[]? | {RuleID,Severity,FilePath,L
 ```
 
 - **Upgrading from v2.2.0:** file and repository scans with JSON work on the older release. For stdin, JSONL, `--fail-on`, baselines, MCP or agent files, use v2.3.0 or newer. Report unavailable capabilities rather than silently skipping them.
-- **Coverage:** Prefer v2.4.0 or newer. With v2.3.0, check stdin is nonempty, use a GitLab repository scan instead of single-file mode and run the GitHub CLI repository scan for Dependabot coverage. Never count skipped repositories as clean.
+- **Coverage:** Prefer v2.4.1 or newer. With v2.3.0, check stdin is nonempty, use a GitLab repository scan instead of single-file mode and run the GitHub CLI repository scan for Dependabot coverage. Never count skipped repositories as clean.
 - **Current builds:** `--workflow -` reads complete YAML from stdin. `--min-severity INFO` includes hardening notes. `--fail-on HIGH` requests exit 2 on a reported HIGH or CRITICAL; exit 0 alone never means no findings. Other nonzero exits are errors, not successful scans. Preserve the exit status before parsing the report.
 - **MCP alternative:** use `scan_repo` with `path` pointing to the local checkout on the server, or `scan_workflow` with `workflow` containing the entire YAML string and optional `filename`. Set `platform` to `github` or `gitlab` and `min_severity` explicitly, e.g. `LOW`. `list_rules` takes `{}`. Check for protocol errors and `isError` before parsing the JSON in `content[0].text`. Do not assume CLI policy or baseline settings apply to MCP.
 

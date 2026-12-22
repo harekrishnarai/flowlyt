@@ -24,7 +24,7 @@ Presented at AppSec Village DEF CON 33 and Black Hat Europe 2025.
 
 See the [installation guide](https://docs.flowlyt.dev/getting-started/installation) for release binaries, checksum verification, containers and platform requirements. The [quickstart](https://docs.flowlyt.dev/getting-started/quickstart) walks through your first scan and how to verify a fix.
 
-> **Upgrading?** [v2.4.0](https://github.com/harekrishnarai/flowlyt/releases/latest) adds `flowlyt setup`, `upgrade`, `info`, `status` and `doctor`. Run `flowlyt --version` to check the binary on your `PATH`, then `flowlyt doctor` after upgrading.
+> **Upgrading?** [v2.4.1](https://github.com/harekrishnarai/flowlyt/releases/latest) adds `flowlyt setup`, `upgrade`, `info`, `status` and `doctor`. Run `flowlyt --version` to check the binary on your `PATH`, then `flowlyt doctor` after upgrading.
 
 ### Install script (macOS / Linux)
 
@@ -44,7 +44,7 @@ brew install harekrishnarai/flowlyt/flowlyt
 ### Go
 
 ```bash
-go install github.com/harekrishnarai/flowlyt/v2/cmd/flowlyt@v2.4.0
+go install github.com/harekrishnarai/flowlyt/v2/cmd/flowlyt@v2.4.1
 ```
 
 Or build from source:
