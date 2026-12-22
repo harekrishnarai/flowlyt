@@ -63,6 +63,11 @@ var version = constants.AppVersion
 // Go toolchain embeds.
 var commit = "unknown"
 
+// buildDate is the optional build timestamp, overridable with
+// -ldflags "-X main.buildDate=<date>". Source builds fall back to the VCS time
+// the Go toolchain embeds.
+var buildDate = ""
+
 // exitCodeError lets a command request a specific process exit code without
 // being treated as an application error.
 type exitCodeError struct {
@@ -469,6 +474,37 @@ func main() {
 				},
 				Action: upgradeAction,
 			},
+			{
+				Name:   "info",
+				Usage:  "Show build, platform and installation information",
+				Action: infoAction,
+			},
+			{
+				Name:  "status",
+				Usage: "Report agent skill and MCP setup state",
+				Flags: []cli.Flag{
+					&cli.BoolFlag{
+						Name:  "json",
+						Usage: "Emit a machine-readable report",
+					},
+				},
+				Action: statusAction,
+			},
+			{
+				Name:  "doctor",
+				Usage: "Validate the Flowlyt installation and setup",
+				Flags: []cli.Flag{
+					&cli.BoolFlag{
+						Name:  "offline",
+						Usage: "Skip the GitHub release check",
+					},
+					&cli.BoolFlag{
+						Name:  "json",
+						Usage: "Emit diagnostics as JSON",
+					},
+				},
+				Action: doctorAction,
+			},
 		},
 	}
 
@@ -544,6 +580,74 @@ func upgradeAction(c *cli.Context) error {
 		Err:     c.App.ErrWriter,
 		In:      c.App.Reader,
 	})
+}
+
+// infoAction prints build and installation information.
+func infoAction(c *cli.Context) error {
+	return setup.Info(setup.DiagnosticsOptions{
+		Version:   version,
+		Commit:    currentCommit(),
+		BuildDate: currentBuildDate(),
+		Context:   c.Context,
+		Out:       c.App.Writer,
+		Err:       c.App.ErrWriter,
+	})
+}
+
+// statusAction reports setup state, exiting 1 when something is missing.
+func statusAction(c *cli.Context) error {
+	healthy, err := setup.Status(setup.DiagnosticsOptions{
+		Version: version,
+		Commit:  currentCommit(),
+		Context: c.Context,
+		JSON:    c.Bool("json"),
+		Out:     c.App.Writer,
+		Err:     c.App.ErrWriter,
+	})
+	if err != nil {
+		return err
+	}
+	if !healthy {
+		return &exitCodeError{code: 1}
+	}
+	return nil
+}
+
+// doctorAction validates the installation, exiting 1 when a check failed.
+func doctorAction(c *cli.Context) error {
+	healthy, err := setup.Doctor(setup.DiagnosticsOptions{
+		Version: version,
+		Commit:  currentCommit(),
+		Context: c.Context,
+		JSON:    c.Bool("json"),
+		Offline: c.Bool("offline"),
+		Out:     c.App.Writer,
+		Err:     c.App.ErrWriter,
+	})
+	if err != nil {
+		return err
+	}
+	if !healthy {
+		return &exitCodeError{code: 1}
+	}
+	return nil
+}
+
+// currentBuildDate reports the linker value or the embedded VCS time.
+func currentBuildDate() string {
+	if buildDate != "" {
+		return buildDate
+	}
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return ""
+	}
+	for _, setting := range info.Settings {
+		if setting.Key == "vcs.time" && setting.Value != "" {
+			return setting.Value
+		}
+	}
+	return ""
 }
 
 // currentCommit reports the embedded VCS revision unless the linker set one.
